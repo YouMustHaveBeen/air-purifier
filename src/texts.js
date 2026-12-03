@@ -26,7 +26,6 @@ export const T = {
   service: 'Служебное сообщение',
   loading: 'Загрузка…',
   chatStart: 'Это начало чата',
-  reactionsTitle: 'Реакции',
   rankAdmin: 'админ',
   rankOwner: 'владелец',
   showFrom: 'Показать сообщения от',

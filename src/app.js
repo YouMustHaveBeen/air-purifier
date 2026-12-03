@@ -614,7 +614,8 @@ async function showWhoReacted(id) {
   try {
     const rows = (await tg.getReactionsList(id)).filter((r) => !F.isHiddenUser(r.id));
     const sheet = $('#sheet');
-    sheet.innerHTML = `<h4>${esc(T.reactionsTitle)}</h4>` + rows.map((r) => `<div class="row who"><span class="av" data-uid="${esc(r.id)}" style="background-color:${nameColor(r.id)}">${esc([...(r.name || '?')][0])}</span><span class="wt"><b>${esc(r.name)}</b><small><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 7.5 2.6c0 5.4-7.5 10-7.5 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>${esc(reactedAt(r.date))}</small></span><span class="r">${reactionIcon(r.key)}</span></div>`).join('');
+    sheet.classList.add('whopop');
+    sheet.innerHTML = rows.map((r) => `<div class="row who"><span class="av" data-uid="${esc(r.id)}" style="background-color:${nameColor(r.id)}">${esc([...(r.name || '?')][0])}</span><span class="wt"><b>${esc(r.name)}</b><small><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 7.5 2.6c0 5.4-7.5 10-7.5 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>${esc(reactedAt(r.date))}</small></span><span class="r">${reactionIcon(r.key)}</span></div>`).join('');
     sheet.querySelectorAll('.av').forEach((av) => {
       avatarOf(av.dataset.uid, id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
     });
@@ -659,7 +660,7 @@ async function openProfile(uid, x, y) {
 function closeFloating() {
   shared.flushNow();
   const sheet = $('#sheet');
-  sheet.classList.remove('pop', 'dlg');
+  sheet.classList.remove('pop', 'dlg', 'whopop');
   sheet.style.left = sheet.style.top = '';
   $('#overlay').hidden = true;
   $('#menu').hidden = true;

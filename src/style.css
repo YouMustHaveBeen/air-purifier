@@ -287,6 +287,7 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .from-chip { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid #f0f0f0; font-weight: 600; }
 .from-chip button { color: #8a979f; font-size: 16px; padding: 2px 6px; }
 .found-n { padding: 6px 14px; background: #f5f7f9; color: #8a979f; font-size: 13px; }
+.sheet.whopop { top: 50%; bottom: auto; left: 50%; right: auto; transform: translate(-50%, -50%); width: min(340px, calc(100vw - 24px)); max-height: min(560px, calc(100dvh - 24px)); border-radius: 14px; padding: 10px 16px; box-shadow: 0 4px 24px rgba(0,0,0,.25); }
 .sheet.dlg { top: 50%; bottom: auto; left: 50%; right: auto; transform: translate(-50%, -50%); width: min(380px, calc(100vw - 24px)); max-height: min(560px, calc(100dvh - 24px)); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; }
 .sheet.dlg #from-q { font: inherit; font-size: 16px; padding: 8px 12px; border: 1px solid #cfd8dc; border-radius: 18px; outline: none; margin-bottom: 6px; }
 .from-list { flex: 1; overflow-y: auto; min-height: 120px; }
@@ -380,3 +381,7 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 
 /* No zoom on double tap; pinch zoom stays */
 html, body { touch-action: manipulation; }
+
+@media (max-width: 759px) {
+  .sheet.whopop { width: calc(100vw - 24px); }
+}
