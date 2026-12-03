@@ -1,0 +1,10 @@
+{
+  "name": "air-purifier",
+  "compatibility_date": "2025-11-01",
+  // A small gate in front of the static site: only the owner, signed in through the bot, gets the files.
+  "main": "worker/index.js",
+  "assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": true },
+  // OWNER_ID: the only Telegram account the bot gives login links to.
+  // Secrets (set with wrangler secret put, never in the repo): BOT_TOKEN, SIGN_SECRET.
+  "vars": { "OWNER_ID": "", "BOT_USERNAME": "" }
+}

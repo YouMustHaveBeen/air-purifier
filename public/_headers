@@ -1,0 +1,5 @@
+# The app may talk only to its own address and to Telegram's web endpoints.
+/*
+  Content-Security-Policy: default-src 'self'; connect-src 'self' wss://*.web.telegram.org; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
