@@ -1,6 +1,16 @@
 // Draws Telegram custom emoji and stickers (static webp, animated tgs, video webm) into elements with class "ce".
-// Animations run only while visible, to keep long chats light. Elements with data-still show the first frame only (the picker holds hundreds).
-import lottie from 'lottie-web/build/player/esm/lottie_light.min.js';
+// Animations run only while visible, to keep long chats light.
+// The animation player is a separate file, not part of the app's main file. It is loaded a few seconds after the feed is first
+// shown (or at the first animated emoji): an app left open across an update would not find this version's file on the site later.
+let lottiePromise = null;
+const lottieLib = () => (lottiePromise ||= import('lottie-web/build/player/esm/lottie_light.min.js').then((m) => m.default)
+  .catch((e) => { lottiePromise = null; throw e; }));
+let preloadAsked = false;
+function preloadLottie() {
+  if (preloadAsked) return;
+  preloadAsked = true;
+  setTimeout(() => lottieLib().catch(() => {}), 3000);
+}
 import * as tg from './telegram.js';
 
 const docs = new Map(); // document id -> Document
@@ -14,7 +24,7 @@ function sweep() {
   for (const el of live) {
     if (el.isConnected) continue;
     live.delete(el);
-    observer.unobserve(el);
+    observerOf(el).unobserve(el);
     el._anim?.destroy();
     el._anim = null;
     if (el._video) { el._video.pause(); el._video.removeAttribute('src'); el._video.load(); el._video = null; }
@@ -22,14 +32,30 @@ function sweep() {
 }
 setInterval(sweep, 3000);
 
-const observer = new IntersectionObserver((entries) => {
+// An element with data-still lives in the emoji panel (hundreds of them): it animates only while it is on the screen
+// and is released when scrolled away, so the phone holds a few dozen animations at a time.
+function release(el) {
+  el._anim?.destroy();
+  el._anim = null;
+  if (el._video) { el._video.pause(); el._video.removeAttribute('src'); el._video.load(); el._video = null; }
+  live.delete(el);
+  el.textContent = '';
+  el._started = false;
+}
+
+function onSight(entries) {
   for (const e of entries) {
     const el = e.target;
     if (e.isIntersecting) {
       if (!el._started) { el._started = true; request(el); } else play(el, true);
-    } else play(el, false);
+    } else if (el.dataset.still) release(el);
+    else play(el, false);
   }
-}, { rootMargin: '200px' });
+}
+// The feed preloads 200px around the screen; the panel only 50px (it holds hundreds of elements).
+const feedObserver = new IntersectionObserver(onSight, { rootMargin: '200px' });
+const panelObserver = new IntersectionObserver(onSight, { rootMargin: '50px' });
+const observerOf = (el) => (el.dataset.still ? panelObserver : feedObserver);
 
 export function addDocs(list) {
   for (const d of list) docs.set(d.id.toString(), d);
@@ -39,11 +65,18 @@ export function altOf(doc) {
   return doc.attributes?.find((a) => a.className === 'DocumentAttributeCustomEmoji' || a.className === 'DocumentAttributeSticker')?.alt || '🙂';
 }
 
+export const hasDoc = (id) => docs.has(id);
+
+export function altOfId(id) {
+  return docs.has(id) ? altOf(docs.get(id)) : '🙂';
+}
+
 export function hydrate(root) {
+  preloadLottie();
   sweep();
   root.querySelectorAll('.ce:not([data-h])').forEach((el) => {
     el.dataset.h = '1';
-    observer.observe(el);
+    observerOf(el).observe(el);
   });
 }
 
@@ -90,15 +123,16 @@ function load(doc) {
 
 export async function draw(el, doc) {
   const data = await load(doc);
-  if (!data || !el.isConnected || el._anim || el._video) return;
+  const lottie = data?.type === 'lottie' ? await lottieLib().catch(() => null) : null;
+  if (!data || (data.type === 'lottie' && !lottie) || !el.isConnected || !el._started || el._anim || el._video) return;
   el.textContent = '';
   if (data.type === 'lottie') {
     // lottie mutates its input, so every instance gets its own copy.
-    el._anim = lottie.loadAnimation({ container: el, renderer: 'svg', loop: true, autoplay: !el.dataset.still, animationData: structuredClone(data.json) });
+    el._anim = lottie.loadAnimation({ container: el, renderer: 'svg', loop: true, autoplay: true, animationData: structuredClone(data.json) });
     live.add(el);
   } else if (data.type === 'video') {
     const v = document.createElement('video');
-    Object.assign(v, { src: data.url, muted: true, loop: true, autoplay: !el.dataset.still, playsInline: true });
+    Object.assign(v, { src: data.url, muted: true, loop: true, autoplay: true, playsInline: true });
     el.appendChild(v);
     el._video = v;
     live.add(el);
@@ -111,7 +145,6 @@ export async function draw(el, doc) {
 }
 
 function play(el, on) {
-  if (el.dataset.still) return;
   if (el._anim) on ? el._anim.play() : el._anim.pause();
   if (el._video) on ? el._video.play().catch(() => {}) : el._video.pause();
 }

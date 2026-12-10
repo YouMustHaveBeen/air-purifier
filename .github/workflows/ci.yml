@@ -1,7 +1,7 @@
 name: CI
 
 # Build and tests on every PR into main and every push to main. No secrets needed:
-# the build works without .env (API ID/hash stay empty), the tests need no Cloudflare or Telegram.
+# the build works without .env (API ID/hash stay empty, the chat title is a dummy), the tests need no Cloudflare or Telegram.
 
 on:
   push:
@@ -34,5 +34,7 @@ jobs:
       - run: npm ci
 
       - run: npm run build
+        env:
+          VITE_CHAT_TITLE: ci
 
       - run: npm test

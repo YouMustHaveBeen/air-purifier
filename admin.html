@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Air purifier</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body { margin: 0; background: #f2f3f5; color: #222; font: 15px Roboto, -apple-system, "Segoe UI", Arial, sans-serif; }
+    main { max-width: 720px; margin: 0 auto; padding: 16px; }
+    h1 { font-size: 18px; font-weight: 500; }
+    button { font: inherit; padding: 8px 16px; border: 0; border-radius: 8px; background: #3a90d8; color: #fff; cursor: pointer; }
+    #progress, #stats-info { margin-top: 12px; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title"></h1>
+    <button id="stats-import"></button><input id="stats-file" type="file" accept="application/json,.json" hidden>
+    <div id="stats-info"></div>
+    <div id="progress"></div>
+  </main>
+  <script type="module" src="/src/admin.js"></script>
+</body>
+</html>

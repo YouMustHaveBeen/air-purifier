@@ -1,10 +1,15 @@
 // Builds message DOM from GramJS messages. No Telegram calls here.
 import { T } from './texts.js';
+import { strippedJpg } from './telegram.js';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const NAME_COLORS = ['#e17076', '#eda86c', '#a695e7', '#7bc862', '#6ec9cb', '#65aadd', '#ee7aae'];
+let colorSource = () => '';
+export const setColorSource = (f) => { colorSource = f; };
 export function nameColor(id) {
+  const real = colorSource(id);
+  if (real) return real;
   let h = 0;
   for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return NAME_COLORS[h % NAME_COLORS.length];
@@ -41,7 +46,9 @@ function wrap(seg, e, raw) {
     }
     case 'MessageEntityEmail': return `<a href="mailto:${esc(raw)}">${seg}</a>`;
     case 'MessageEntityMention':
+      return /^@\w+$/.test(raw) ? `<a class="mention" href="https://t.me/${esc(raw.slice(1))}" target="_blank" rel="noopener noreferrer">${seg}</a>` : `<span class="mention">${seg}</span>`;
     case 'MessageEntityMentionName':
+      return `<a class="mention" href="tg://user?id=${esc(String(e.userId))}">${seg}</a>`;
     case 'MessageEntityHashtag':
     case 'MessageEntityCashtag':
     case 'MessageEntityBotCommand':
@@ -105,12 +112,71 @@ export function fileName(m) {
   return attr(m.media?.document, 'DocumentAttributeFilename')?.fileName || T.file;
 }
 
-// The largest photo size that is still at most 1280px, for the feed.
+// The medium photo size for the feed: the largest that is still at most 800px.
 export function feedPhotoSize(photo) {
   const sizes = (photo.sizes || []).filter((s) => s.className === 'PhotoSize' || s.className === 'PhotoSizeProgressive');
   if (!sizes.length) return null;
   sizes.sort((a, b) => a.w - b.w);
-  return sizes.filter((s) => Math.max(s.w, s.h) <= 1280).pop() || sizes[0];
+  return sizes.filter((s) => Math.max(s.w, s.h) <= 800).pop() || sizes[0];
+}
+
+// Tiny preview that comes inside the message itself (no download), for the quote of a reply to a photo.
+const thumbCache = new Map();
+function quoteThumb(m) {
+  const md = m.media;
+  const sizes = md?.photo?.sizes || md?.document?.thumbs || [];
+  const st = sizes.find((x) => x.className === 'PhotoStrippedSize');
+  if (!st) return '';
+  const key = (md.photo || md.document).id.toString();
+  if (!thumbCache.has(key)) thumbCache.set(key, URL.createObjectURL(new Blob([strippedJpg(st.bytes)], { type: 'image/jpeg' })));
+  return thumbCache.get(key);
+}
+
+// The small blurred picture Telegram sends with a video (no extra request).
+function videoThumb(m) {
+  const d = m.media?.document;
+  const st = d?.thumbs?.find((x) => x.className === 'PhotoStrippedSize');
+  if (!st) return '';
+  const key = 'v' + d.id.toString();
+  if (!thumbCache.has(key)) thumbCache.set(key, URL.createObjectURL(new Blob([strippedJpg(st.bytes)], { type: 'image/jpeg' })));
+  return thumbCache.get(key);
+}
+
+// Duration of a video as m:ss (h:mm:ss from an hour).
+const clock = (sec) => {
+  const t = Math.round(sec);
+  const s = String(t % 60).padStart(2, '0');
+  const m = Math.floor(t / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${s}` : `${m}:${s}`;
+};
+
+// The line of a message in the lists (search, pinned, my messages, the windows of the counters): a small picture before the text for a photo,
+// a video, a file with a preview or a link with a picture (taken from the message itself, no request), and the text of the message.
+// The words Photo / Video are shown only when there is no picture.
+function rowThumb(m) {
+  const md = m.media;
+  const holder = md?.photo || md?.document || (md?.className === 'MessageMediaWebPage' ? md.webpage?.photo : null);
+  const sizes = holder?.sizes || holder?.thumbs || [];
+  const st = sizes.find((x) => x.className === 'PhotoStrippedSize');
+  if (!st || !holder.id) return '';
+  const key = 'r' + holder.id.toString();
+  if (!thumbCache.has(key)) thumbCache.set(key, URL.createObjectURL(new Blob([strippedJpg(st.bytes)], { type: 'image/jpeg' })));
+  return thumbCache.get(key);
+}
+
+export function rowContent(m, full = false) {
+  const thumb = rowThumb(m);
+  const kind = mediaKind(m);
+  const own = (m.message || '').replace(/\s+/g, ' ');
+  // full (the windows): the whole text of the message; without full: one line of it.
+  const body = full ? m.message || '' : own.slice(0, 120);
+  let text;
+  if (kind === 'file') text = `📄 ${fileName(m)}${body ? ', ' + body : ''}`; // a file always keeps its name
+  else if (thumb) text = body;
+  // Without a picture the words Photo / Video stay only when the message has no text of its own.
+  else text = m.message && (!kind || kind === 'photo' || kind === 'video') ? body : full && m.message ? m.message : snippet(m);
+  const round = kind === 'video' && attr(m.media.document, 'DocumentAttributeVideo')?.roundMessage;
+  return `<span class="rt">${thumb ? `<img class="rthumb${round ? ' round' : ''}" src="${thumb}" alt="">` : ''}<span class="rtx">${esc(text)}</span></span>`;
 }
 
 function pollQuestion(m) {
@@ -123,11 +189,12 @@ export function snippet(m) {
   const kind = mediaKind(m);
   const text = (m.message || '').replace(/\s+/g, ' ').slice(0, 120);
   if (kind === 'poll') return `${T.poll}: ${pollQuestion(m)}`;
+  if (kind === 'file') return `📄 ${fileName(m)}${text ? ', ' + text : ''}`;
   if (kind) return text ? `${mediaLabel(kind)}, ${text}` : mediaLabel(kind);
   return text;
 }
 
-const time = (date) => new Date(date * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+const time = (date) => new Date(date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
 export function dayKey(date) {
   const d = new Date(date * 1000);
@@ -138,7 +205,7 @@ export function dayLabel(date) {
   const d = new Date(date * 1000);
   const opts = { day: 'numeric', month: 'long' };
   if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
-  return d.toLocaleDateString('ru-RU', opts);
+  return d.toLocaleDateString('en-US', opts);
 }
 
 export function reactionIcon(key) {
@@ -186,6 +253,16 @@ function serviceText(m, ctx) {
       else out = s('ActionKickUser', actor, ctx.nameOf(who));
       break;
     }
+    case 'MessageActionPollAppendAnswer':
+    case 'MessageActionPollDeleteAnswer': {
+      const added = a.className === 'MessageActionPollAppendAnswer';
+      const text = a.answer?.text?.text || '';
+      const keyYou = added ? 'PollAddingActionYou' : 'PollRemovedActionYou';
+      const keyOther = added ? 'PollAddingActionOther' : 'PollRemovedActionOther';
+      const line = m.out ? L[keyYou] : L[keyOther];
+      if (line) out = line.replace(/\\/g, '').replace('%1$s', actor).replace('%2$s', text).replace('%s', text);
+      break;
+    }
     case 'MessageActionPinMessage':
       out = pinnedText(ctx.parent, actor, s, L);
       break;
@@ -212,7 +289,7 @@ function reactionsRow(ctx) {
 }
 
 /**
- * ctx: { senderId, nameOf(id), parentId, parent, parentMissing, reactions: [{key,count,mine}] }
+ * ctx: { senderId, nameOf(id), parentId, parent, parentMissing, parentHidden, quoteText, reactions: [{key,count,mine}] }
  */
 export function buildMessage(m, ctx) {
   const el = document.createElement('div');
@@ -231,12 +308,19 @@ export function buildMessage(m, ctx) {
   h += '<div class="bubble">';
   if (!m.out) {
     const tag = ctx.rank ? `<span class="rank" style="color:${nameColor(ctx.senderId)}">${esc(ctx.rank)}</span>` : '';
-    h += `<div class="name-row"><div class="name" data-uid="${esc(ctx.senderId)}" style="color:${nameColor(ctx.senderId)}">${esc(ctx.nameOf(ctx.senderId))}</div>${tag}</div>`;
+    h += `<div class="name-row"><div class="name" data-uid="${esc(ctx.senderId)}" style="color:${nameColor(ctx.senderId)}">${esc(ctx.nameOf(ctx.senderId))}</div>${ctx.status ? `<span class="ce est" data-ce="${esc(ctx.status)}"></span>` : ''}${tag}</div>`;
   }
   if (ctx.parentId) {
-    if (ctx.parent) {
+    if (ctx.parentHidden) {
+      h += '<div class="quote hid">🗑️</div>';
+    } else if (ctx.parent) {
       const pn = ctx.parent.out ? ctx.myName : ctx.nameOf(ctx.parentSender);
-      h += `<div class="quote" data-jump="${ctx.parentId}"><b>${esc(pn)}</b><span>${esc(snippet(ctx.parent))}</span></div>`;
+      const svc = ctx.parent.className === 'MessageService';
+      const thumb = svc ? '' : quoteThumb(ctx.parent);
+      const line = ctx.quoteText ? ctx.quoteText.replace(/\s+/g, ' ').slice(0, 120) : svc ? serviceText(ctx.parent, { ...ctx, senderId: ctx.parentSender, parent: null })
+        : thumb && mediaKind(ctx.parent) === 'photo' ? (ctx.parent.message || '').replace(/\s+/g, ' ').slice(0, 120) || T.photo
+        : snippet(ctx.parent);
+      h += `<div class="quote${thumb ? ' has-thumb' : ''}" data-jump="${ctx.parentId}">${thumb ? `<img class="qthumb" src="${thumb}" alt="">` : ''}<div class="qt"><b>${esc(pn)}</b><span>${esc(line)}</span></div></div>`;
     } else if (ctx.parentMissing) {
       h += `<div class="quote deleted"><span>${esc(T.deleted)}</span></div>`;
     }
@@ -249,7 +333,15 @@ export function buildMessage(m, ctx) {
   } else if (kind === 'sticker') {
     h += `<div class="sticker ce" data-ce="${m.media.document.id.toString()}"></div>`;
   } else if (kind === 'poll') {
-    h += `<div class="poll">📊 ${esc(T.poll)}: ${esc(pollQuestion(m))}</div>`;
+    const answers = (m.media.poll?.answers || []).map((x) => `<li>${esc(typeof x.text === 'string' ? x.text : x.text?.text || '')}</li>`).join('');
+    h += `<div class="poll"><small>📊 ${esc(T.poll)}</small><b>${esc(pollQuestion(m))}</b><ul>${answers}</ul></div>`;
+  } else if (kind === 'video' && videoThumb(m)) {
+    const v = attr(m.media.document, 'DocumentAttributeVideo');
+    const round = !!v?.roundMessage;
+    const ratio = round ? '1 / 1' : v?.w && v?.h ? `${v.w} / ${v.h}` : '16 / 9';
+    const r = round ? 1 : v?.w && v?.h ? (v.w / v.h).toFixed(4) : 1.7778;
+    const len = v?.duration ? `<span class="vlen">${clock(v.duration)}</span>` : '';
+    h += `<div class="doc vid${round ? ' round' : ''}" data-kind="video" style="aspect-ratio:${ratio};--r:${r}"><img src="${videoThumb(m)}" alt=""><span class="doc-ic">▶</span>${len}<small class="vst"></small></div>`;
   } else if (kind) {
     const label = kind === 'file' ? fileName(m) : mediaLabel(kind);
     const icon = { video: '▶', voice: '🎤', file: '📄' }[kind];

@@ -1,14 +1,15 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#517da2">
   <title>Air purifier</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="data:,">
 </head>
 <body>
+  <div id="boot"></div>
   <div id="login" class="screen" hidden>
     <div id="qr-box" hidden><canvas id="qr"></canvas><p id="qr-hint"></p></div>
     <form id="login-form" hidden autocomplete="off">
@@ -32,19 +33,27 @@
       <button id="search-x" class="hdr-btn" hidden>✕</button>
       <button id="gear" class="hdr-btn">⚙</button>
     </header>
+    <div id="selbar" hidden>
+      <button data-s="x" class="sel-x">✕</button><b id="sel-count"></b>
+      <button data-s="copy"></button><button data-s="forward"></button><button data-s="save"></button><button data-s="delete" class="danger"></button>
+    </div>
     <div class="feed">
     <button id="pinbar" hidden><span class="pin-t"><b></b><span></span></span><span class="pin-n"></span></button>
     <div id="pinlist" hidden></div>
     <div id="search-res" class="sres" hidden><div id="search-head"></div><div id="search-list"></div></div>
     <main id="list"><div id="msgs"></div></main>
     <div id="fabs">
-      <button id="fab-hidden" class="fab" hidden><span>💩</span><i></i></button>
+      <button id="fab-day" class="fab" hidden><span>💬</span><i></i></button>
+      <button id="fab-mine" class="fab" hidden><span>🦊</span><i></i></button>
+      <button id="fab-hm" class="fab" hidden><span>🗑️</span><i></i></button>
+      <button id="fab-hr" class="fab" hidden><span>↩️</span><i></i></button>
       <button id="fab-reactions" class="fab" hidden><span>❤</span><i></i></button>
       <button id="fab-mentions" class="fab at" hidden><span>@</span><i></i></button>
       <button id="fab-down" class="fab" hidden><span>⌄</span><i></i></button>
     </div>
     </div>
     <div id="reply-bar" class="bar" hidden><span class="bar-ic">↩</span><div class="bar-b"><b id="reply-name"></b><span id="reply-text"></span></div><button id="reply-x" class="bar-x">✕</button></div>
+    <div id="edit-bar" class="bar" hidden><span class="bar-ic">✎</span><div class="bar-b"><b id="edit-name"></b><span id="edit-text"></span></div><button id="edit-x" class="bar-x">✕</button></div>
     <div id="photo-bar" class="bar" hidden><img id="photo-prev" alt=""><div class="bar-b"></div><button id="photo-x" class="bar-x">✕</button></div>
     <div id="composer">
       <div class="cpill">
@@ -61,12 +70,47 @@
   <div id="settings" class="screen" hidden>
     <header class="hdr"><button id="back" class="hdr-btn">←</button><div class="title" id="settings-title"></div></header>
     <div class="set">
-      <section class="sec">
+      <section class="sec fold">
         <h4 id="hidden-title"></h4>
         <textarea id="hidden-input" rows="4" spellcheck="false" autocapitalize="off"></textarea>
         <div id="hidden-hint" class="hint"></div>
         <button id="hidden-save" class="btn"></button>
         <div id="hidden-result" class="res"></div>
+      </section>
+      <section class="sec fold">
+        <h4 id="show-title"></h4>
+        <textarea id="show-input" rows="3" spellcheck="false" autocapitalize="off"></textarea>
+        <div id="show-hint" class="hint"></div>
+        <button id="show-save" class="btn"></button>
+        <div id="show-result" class="res"></div>
+      </section>
+      <section class="sec">
+        <label class="sw"><input id="mine-on" type="checkbox"><span id="mine-label"></span></label>
+        <label class="sw"><input id="replies-on" type="checkbox"><span id="replies-label"></span></label>
+        <label class="sw"><input id="chains-on" type="checkbox"><span id="chains-label"></span></label>
+      </section>
+      <section class="sec fold">
+        <h4 id="words-title"></h4>
+        <textarea id="words-input" rows="3" spellcheck="false" autocapitalize="off"></textarea>
+        <div id="words-hint" class="hint"></div>
+        <button id="words-save" class="btn"></button>
+      </section>
+      <section class="sec">
+        <h4 id="threads-title"></h4>
+        <label class="sw"><input id="threads-on" type="checkbox"><span id="threads-label"></span></label>
+        <div id="threads-hint" class="hint"></div>
+      </section>
+      <section class="sec">
+        <h4 id="total-title"></h4>
+        <div id="total-hm"></div>
+      </section>
+      <section class="sec">
+        <h4 id="avg-title"></h4>
+        <select id="recent-period"><option value="today"></option><option value="yesterday"></option><option value="week"></option></select>
+        <div class="avg" id="td-day"><span>💬</span><b></b><div></div></div>
+        <div class="avg" id="td-top"><span class="lead" hidden><i class="av"></i><b></b></span><span class="lead" hidden><i class="av"></i><b></b></span><span class="lead" hidden><i class="av"></i><b></b></span><div class="hint" hidden></div></div>
+        <div class="avg" id="td-mine"><span>🦊</span><b></b><div></div></div>
+        <div class="avg" id="td-hm"><span>🗑️</span><b></b><div class="lbl"></div></div>
       </section>
       <section class="sec"><button id="logout" class="link-danger"></button></section>
     </div>

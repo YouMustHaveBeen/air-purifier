@@ -1,5 +1,4 @@
 // First-run login: QR code on a computer, phone number + code on a phone; cloud password only if one is set.
-import QRCode from 'qrcode';
 import { T } from './texts.js';
 import * as tg from './telegram.js';
 
@@ -44,15 +43,22 @@ function ask(kind) {
   });
 }
 
+// The QR library is a separate file, needed only for the sign-in: it is loaded when the sign-in screen opens
+// (not at the QR itself: a screen left open across an update would not find this version's file on the site).
+let qrPromise = null;
+const qrLib = () => (qrPromise ||= import('qrcode').then((m) => m.default).catch((e) => { qrPromise = null; throw e; }));
+
 async function showQr(url) {
   $('#login-form').hidden = true;
   $('#qr-box').hidden = false;
   $('#qr-hint').textContent = T.qrHint;
+  const QRCode = await qrLib();
   await QRCode.toCanvas($('#qr'), url, { width: 240, margin: 1 });
 }
 
 export async function runLogin() {
   $('#login').hidden = false;
+  qrLib().catch(() => {});
   const onComputer = matchMedia('(pointer: fine)').matches;
   for (;;) {
     try {
