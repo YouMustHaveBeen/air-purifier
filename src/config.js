@@ -1,4 +1,4 @@
-// API ID and hash come from the local .env file at build time and are never committed.
+// API ID, hash and the chat title come from the local .env file at build time and are never committed.
 export const API_ID = Number(import.meta.env.VITE_TG_API_ID);
 export const API_HASH = import.meta.env.VITE_TG_API_HASH;
 // The chat is found by this title (VITE_CHAT_TITLE in .env), ignoring letter case; the window shows its title from Telegram.

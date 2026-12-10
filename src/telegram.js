@@ -1,7 +1,8 @@
 // The only module that talks to Telegram (GramJS over WSS). Everything else gets plain data or GramJS messages from here.
-import { TelegramClient, Api } from 'telegram';
+import { TelegramClient, Api, errors } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { CustomFile } from 'telegram/client/uploads';
+import { strippedPhotoToJpg } from 'telegram/Utils';
 import bigInt from 'big-integer';
 import { API_ID, API_HASH, CHAT_KEY, DATA_CHANNEL } from './config.js';
 import { DEFAULT_REACTIONS } from './emoji.js';
@@ -22,12 +23,37 @@ export function init() {
     deviceModel: 'Air purifier',
     systemVersion: navigator.platform || 'Web',
     appVersion: '1.0',
-    langCode: 'ru',
-    systemLangCode: 'ru',
+    langCode: 'en',
+    systemLangCode: 'en',
   });
   client.setLogLevel('none');
+  // Every request goes through invoke: a FLOOD_WAIT answer is noted there, so the optional requests wait as long as Telegram says.
+  const invoke = client.invoke.bind(client);
+  client.invoke = async (...args) => {
+    try { return await invoke(...args); } catch (e) { noteFlood(e, args[0]); throw e; }
+  };
+  // The library reconnects silently; the last warning or error is kept so a failed start can say why.
+  for (const level of ['warn', 'error']) client._log[level] = (m) => { lastLog = String(m?.message || m).slice(0, 200); };
 }
 
+export let lastLog = '';
+
+// FLOOD_WAIT on loading (history, messages, files, profiles): Telegram asked to wait this long. Downloads, avatars,
+// the catch-up and reading the shared file wait until then. GramJS itself waits out short ones (under a minute) and repeats the request.
+let floodUntil = 0;
+// A wait on looking up a username, searching or sending limits only that request (it can last hours), so loading goes on.
+// (messages.Search is not here: it also loads the shared file and the pinned messages.)
+const OWN_LIMIT = new Set(['contacts.ResolveUsername', 'channels.GetParticipants', 'messages.SendMessage', 'messages.SendMedia',
+  'messages.EditMessage', 'messages.SendReaction', 'messages.ForwardMessages', 'messages.DeleteMessages', 'channels.DeleteMessages',
+  'messages.ReadHistory', 'channels.ReadHistory', 'messages.ReadMentions', 'messages.ReadReactions', 'messages.GetMessageReactionsList']);
+function noteFlood(e, request) {
+  if (request && OWN_LIMIT.has(request.className)) return;
+  // Only FLOOD_WAIT itself: the slow mode of a chat (SlowModeWaitError) is a FloodError too, but it limits only sending there.
+  if (e instanceof errors.FloodWaitError && e.seconds) floodUntil = Math.max(floodUntil, Date.now() + e.seconds * 1000 + 1000);
+}
+// The seconds Telegram asked to wait in a FLOOD_WAIT error, 0 for any other error.
+export const floodSeconds = (e) => (e instanceof errors.FloodWaitError ? e.seconds || 0 : 0);
+export const floodLeft = () => Math.max(0, floodUntil - Date.now());
 export const isConnected = () => !!client?.connected;
 export const myId = () => (me ? me.id.toString() : '');
 export const myName = () => (me ? displayName(me) : '');
@@ -39,6 +65,11 @@ function saveSession() {
 
 export async function connect() {
   await client.connect();
+}
+
+// Closes the connection for good (destroy also stops the update loop, which would connect again after a plain disconnect).
+export async function disconnect() {
+  await client?.destroy();
 }
 
 export async function isAuthorized() {
@@ -113,6 +144,7 @@ export async function loginWithPhone({ phone, code, password, onError }) {
 
 export async function logout() {
   try { await client.invoke(new Api.auth.LogOut()); } catch {}
+  try { await caches.delete(AV_CACHE); } catch {}
 }
 
 export function displayName(e) {
@@ -136,6 +168,36 @@ function remember(msgs) {
 }
 
 export const nameOf = (id) => names.get(String(id)) || '';
+
+// Name colors: the one the person chose in the profile, else Telegram's default for their id.
+const BASE_COLORS = ['#cc5049', '#d67722', '#955cdb', '#40a920', '#309eba', '#368ad1', '#c7508b'];
+const peerColors = new Map(Object.entries(store.get('peerColors', {}) || {}));
+// REQUEST BUDGET EXCEPTION: one request per start to learn the colors of profile name styles; the stored hash makes the answer empty when nothing changed.
+export async function loadPeerColors() {
+  try {
+    const r = await client.invoke(new Api.help.GetPeerColors({ hash: store.get('peerColorsHash', 0) || 0 }));
+    if (r.className === 'help.PeerColorsNotModified') return;
+    store.set('peerColorsHash', r.hash ?? 0);
+    for (const o of r.colors || []) {
+      const c = o.colors?.colors?.[0];
+      if (o.colorId != null && c != null) peerColors.set(String(o.colorId), '#' + (c & 0xffffff).toString(16).padStart(6, '0'));
+    }
+    store.set('peerColors', Object.fromEntries(peerColors));
+  } catch {}
+}
+export function colorOf(id) {
+  const e = entities.get(String(id));
+  if (!e || e.id == null) return '';
+  const idx = e.color?.color ?? Number(String(e.id).replace('-', '')) % 7;
+  return idx < 7 ? BASE_COLORS[idx] : peerColors.get(String(idx)) || '';
+}
+
+// Id of the custom emoji shown next to a person's name, or ''.
+export const statusOf = (id) => {
+  const s = entities.get(String(id))?.emojiStatus;
+  if (!s?.documentId) return '';
+  return s.until && s.until < Date.now() / 1000 ? '' : s.documentId.toString();
+};
 
 export function peerIdStr(p) {
   if (!p) return '';
@@ -202,6 +264,7 @@ export const SERVICE_KEYS = [
   'ActionKickUser', 'ActionKickUserYou', 'ActionYouKickUser', 'ActionPinnedNoText', 'ActionPinnedText',
   'ActionPinnedPhoto', 'ActionPinnedVideo', 'ActionPinnedVoice', 'ActionPinnedSticker', 'ActionPinnedFile',
   'ActionPinnedPoll', 'ActionPinnedQuiz', 'PinnedMessage', 'PreviousPinnedMessage', 'PinnedMessages',
+  'PollAddingActionYou', 'PollAddingActionOther', 'PollRemovedActionYou', 'PollRemovedActionOther',
   'TodayAtFormattedWithToday', 'YesterdayAtFormatted', 'formatDateAtTime',
 ];
 
@@ -250,10 +313,13 @@ export async function getRanks() {
 // Server-side search in the chat, newest first.
 export async function searchMessages(q, { fromId = null, offsetId = 0, limit = 50 } = {}) {
   const opts = { search: q, limit, offsetId };
-  if (fromId) opts.fromUser = entities.get(String(fromId)) || bigInt(fromId);
+  // Messages sent in the name of the group (an anonymous admin) have the chat itself as the author.
+  if (fromId) opts.fromUser = String(fromId) === info.id ? peer : entities.get(String(fromId)) || bigInt(fromId);
   const r = await client.getMessages(peer, opts);
   remember(r);
-  return { total: r.total ?? r.length, list: [...r].filter((m) => m && m.className === 'Message') };
+  const all = [...r].filter(Boolean);
+  // rawCount and lastId come from the whole answer (service messages too), so a page that is full is told from one that is the last.
+  return { total: r.total ?? r.length, list: all.filter((m) => m.className === 'Message'), rawCount: all.length, lastId: all.length ? all[all.length - 1].id : 0 };
 }
 
 // Chat members for the author picker: [{ id, name, username }], found by name when q is given.
@@ -264,6 +330,51 @@ export async function searchMembers(q) {
   return (r.users || []).filter((u) => !u.deleted).map((u) => ({ id: u.id.toString(), name: displayName(u), username: u.username || '' }));
 }
 
+// Usernames of the chat members { userId: username } (only those who have one). REQUEST BUDGET EXCEPTION: ceil(members / 200) requests, at most once a day when the Statistics page data is sent.
+// The people in the chat now: { usernames: { id: username }, ids: [every member id] }.
+export async function chatMembers() {
+  if (info.t !== 'channel') return { usernames: {}, ids: [] };
+  const out = {};
+  const ids = [];
+  for (let offset = 0; offset < 20000; offset += 200) {
+    const r = await client.invoke(new Api.channels.GetParticipants({ channel: inputChannel(), filter: new Api.ChannelParticipantsRecent(), offset, limit: 200, hash: bigInt(0) }));
+    for (const u of r.users || []) {
+      if (u.deleted) continue;
+      ids.push(u.id.toString());
+      if (u.username) out[u.id.toString()] = u.username;
+    }
+    if ((r.participants || []).length < 200) break;
+  }
+  return { usernames: out, ids };
+}
+
+// Who put reactions on a message: the ids of the reactors, one entry per reaction (more than one request only for a message with over 100 reactions).
+// The popup list of reactions (getReactionsList) asks only the first page and keeps names; this one is for the Statistics data on /admin.
+// `names` gets { id: name } of the people in the answer: Telegram sends them with it, also for people who have left the chat.
+export async function messageReactors(id, names = {}) {
+  const out = [];
+  let offset;
+  for (let i = 0; i < 20; i++) {
+    const r = await client.invoke(new Api.messages.GetMessageReactionsList({ peer, id, limit: 100, offset }));
+    for (const p of r.reactions || []) { const who = peerIdStr(p.peerId); if (who) out.push(who); }
+    for (const u of r.users || []) if (u?.id != null && !u.deleted) names[u.id.toString()] = displayName(u).slice(0, 80);
+    if (!r.nextOffset) break;
+    offset = r.nextOffset;
+  }
+  return out;
+}
+
+// GramJS waits out a FLOOD_WAIT shorter than this many seconds by itself and repeats the request. /admin sets 0: it waits on its own and slows down.
+export function setFloodSleep(seconds) { client.floodSleepThreshold = seconds; }
+
+// Numeric id of a user by @username, or '' when not found. REQUEST BUDGET EXCEPTION: one request when the Statistics page data is sent.
+export async function resolveUserId(username) {
+  try {
+    const r = await client.invoke(new Api.contacts.ResolveUsername({ username }));
+    return (r.users || [])[0]?.id.toString() || '';
+  } catch { return ''; }
+}
+
 export async function getByIds(ids) {
   const r = await client.getMessages(peer, { ids });
   remember(r);
@@ -272,7 +383,17 @@ export async function getByIds(ids) {
 
 export async function getReadState() {
   const r = await client.invoke(new Api.messages.GetPeerDialogs({ peers: [new Api.InputDialogPeer({ peer })] }));
-  return { readInboxMaxId: r.dialogs[0]?.readInboxMaxId || 0, readOutboxMaxId: r.dialogs[0]?.readOutboxMaxId || 0 };
+  const d = r.dialogs[0];
+  return { readInboxMaxId: d?.readInboxMaxId || 0, readOutboxMaxId: d?.readOutboxMaxId || 0, topMessage: d?.topMessage || 0 };
+}
+
+// A new message as it came in an update, when it can be shown as is: a plain message (not forwarded, not via a bot)
+// whose author is already known here. Otherwise null, and the message is asked for by id (that answer brings the names).
+export function fromUpdate(m) {
+  if (m?.className !== 'Message' || m.fwdFrom || m.viaBotId) return null;
+  const from = peerIdStr(m.fromId);
+  if (from && !names.has(from)) return null;
+  return m;
 }
 
 export async function readHistory(maxId) {
@@ -351,12 +472,33 @@ export async function getReactionsList(msgId) {
   return r.reactions.map((x) => ({ key: reactionKey(x.reaction), id: peerIdStr(x.peerId), name: nameOf(peerIdStr(x.peerId)), date: x.date }));
 }
 
+// Custom emoji come from the composer as { offset, length, docId }; entities kept from an edited message are already Telegram objects.
 function toEntities(list) {
-  return list.map((e) => new Api.MessageEntityCustomEmoji({ offset: e.offset, length: e.length, documentId: bigInt(e.docId) }));
+  return list.map((e) => e.className ? e : new Api.MessageEntityCustomEmoji({ offset: e.offset, length: e.length, documentId: bigInt(e.docId) }));
 }
 
-export async function sendText(text, entities, replyTo) {
+// REQUEST BUDGET: a reply with a quote is the same one message request as a plain reply, the quote travels inside it.
+export async function sendText(text, entities, replyTo, quote) {
+  if (replyTo && quote?.text) {
+    const request = new Api.messages.SendMessage({
+      peer,
+      message: text,
+      entities: toEntities(entities),
+      replyTo: new Api.InputReplyToMessage({ replyToMsgId: replyTo, quoteText: quote.text, quoteOffset: quote.offset }),
+    });
+    const result = await client.invoke(request);
+    const sent = client._getResponseMessage(request, result, peer);
+    if (sent) remember([sent]);
+    return sent;
+  }
   const m = await client.sendMessage(peer, { message: text, formattingEntities: toEntities(entities), replyTo: replyTo || undefined, parseMode: false });
+  if (m) remember([m]);
+  return m;
+}
+
+// Changes the text (or the caption of a photo) of one of our own messages.
+export async function editText(msgId, text, entities) {
+  const m = await client.editMessage(peer, { message: msgId, text, formattingEntities: toEntities(entities), parseMode: false });
   if (m) remember([m]);
   return m;
 }
@@ -385,13 +527,23 @@ function enqueue(fn) {
     pump();
   });
 }
+let pumpTimer = null;
 function pump() {
+  const wait = floodLeft();
+  if (wait) {
+    if (!pumpTimer) pumpTimer = setTimeout(() => { pumpTimer = null; pump(); }, wait);
+    return;
+  }
   while (active < 4 && queue.length) {
     const { fn, resolve, reject } = queue.shift();
     active++;
-    fn().then(resolve, reject).finally(() => { active--; pump(); });
+    // Downloads go to Telegram past invoke, so their FLOOD_WAIT is noted here.
+    fn().then(resolve, (e) => { noteFlood(e); reject(e); }).finally(() => { active--; pump(); });
   }
 }
+
+// The tiny preview that comes inside a message (PhotoStrippedSize) as JPEG bytes, without a request.
+export const strippedJpg = (bytes) => strippedPhotoToJpg(bytes);
 
 // The size goes by its type letter: GramJS finds progressive sizes only that way (it returns an empty file for the object).
 export const downloadPhoto = (m, size) => enqueue(() => client.downloadMedia(m, { thumb: size }));
@@ -403,14 +555,52 @@ const avatars = new Map();
 const avFailed = new Map(); // id -> time of the last failed lookup, so a failure is retried later, not on every redraw
 const RETRY_MS = 60000;
 
-// Photos already kept on the device, by user: shown at once for people known only from a reaction.
-const savedAv = new Map(); // id -> store key of a saved copy
-try {
-  for (const k of Object.keys(localStorage)) {
-    const m = /^bc_(av_(\d+)_\d+)$/.exec(k);
-    if (m) savedAv.set(m[2], m[1]);
-  }
-} catch {}
+// The photos are kept in the browser's file cache, not in localStorage: its few megabytes hold the session and the settings.
+// At most AV_MAX people; above that the photos of those shown longest ago are dropped (downloaded again when needed).
+const AV_CACHE = 'air-purifier-avatars';
+const AV_MAX = 400;
+const avIndex = new Map(Object.entries(store.get('avIndex', {}) || {})); // id -> [photo id, time last shown]
+let avIndexTimer = null;
+const saveAvIndex = () => {
+  clearTimeout(avIndexTimer);
+  avIndexTimer = setTimeout(() => store.set('avIndex', Object.fromEntries(avIndex)), 2000);
+};
+const avUrl = (id, photoId) => `/avatar-cache/${id}/${photoId}`;
+// Photos that were kept in localStorage before are dropped once: they are downloaded again into the file cache.
+try { for (const k of Object.keys(localStorage)) if (/^bc_av_\d+_-?\d+$/.test(k)) localStorage.removeItem(k); } catch {}
+
+const toDataUrl = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+async function avRead(id, photoId) {
+  try {
+    const res = await (await caches.open(AV_CACHE)).match(avUrl(id, photoId));
+    if (!res) return null;
+    avIndex.set(id, [photoId, Date.now()]);
+    saveAvIndex();
+    return await toDataUrl(await res.blob());
+  } catch { return null; }
+}
+
+async function avWrite(id, photoId, buf) {
+  try {
+    const c = await caches.open(AV_CACHE);
+    const old = avIndex.get(id);
+    if (old && old[0] !== photoId) await c.delete(avUrl(id, old[0]));
+    await c.put(avUrl(id, photoId), new Response(new Blob([buf], { type: 'image/jpeg' })));
+    avIndex.set(id, [photoId, Date.now()]);
+    if (avIndex.size > AV_MAX) {
+      const oldest = [...avIndex].sort((a, b) => a[1][1] - b[1][1]).slice(0, avIndex.size - AV_MAX);
+      for (const [k, [p]] of oldest) { avIndex.delete(k); await c.delete(avUrl(k, p)); }
+    }
+    // A new photo is listed at once (a phone may close the app within seconds); only the time last shown is saved later.
+    store.set('avIndex', Object.fromEntries(avIndex));
+  } catch {}
+}
 
 // A user known only from a reaction: ask for them by id, then through the reactions of that message.
 async function lookupUser(id, msgId) {
@@ -435,29 +625,23 @@ export function avatar(id, msgId) {
   if (Date.now() - (avFailed.get(id) || 0) < RETRY_MS) return Promise.resolve(null);
   const fail = () => { avFailed.set(id, Date.now()); avatars.delete(id); return null; };
   if (!entities.has(id)) {
-    const kept = savedAv.has(id) ? store.get(savedAv.get(id)) : null;
-    if (kept) {
-      const p = Promise.resolve(kept);
-      avatars.set(id, p);
-      return p;
-    }
-    const p = enqueue(() => lookupUser(id, msgId)).then((ok) => { avatars.delete(id); return ok ? avatar(id) : fail(); }).catch(fail);
+    // A photo kept on the device is shown at once for people known only from a reaction.
+    const kept = avIndex.get(id);
+    const p = (kept ? avRead(id, kept[0]) : Promise.resolve(null)).then((url) => url
+      || enqueue(() => lookupUser(id, msgId)).then((ok) => { avatars.delete(id); return ok ? avatar(id) : fail(); }))
+      .catch(fail);
     avatars.set(id, p);
     return p;
   }
   const e = entities.get(id);
   const photoId = e?.photo?.photoId?.toString();
   if (!photoId) return Promise.resolve(null);
-  const key = `av_${id}_${photoId}`;
-  const saved = store.get(key);
-  const p = saved ? Promise.resolve(saved) : enqueue(() => client.downloadProfilePhoto(e, { isBig: false }))
-    .then((buf) => {
+  const p = (avIndex.get(id)?.[0] === photoId ? avRead(id, photoId) : Promise.resolve(null))
+    .then((url) => url || enqueue(() => client.downloadProfilePhoto(e, { isBig: false })).then((buf) => {
       if (!buf || !buf.length) return fail();
-      const url = 'data:image/jpeg;base64,' + Buffer.from(buf).toString('base64');
-      store.set(key, url);
-      savedAv.set(id, key);
-      return url;
-    })
+      avWrite(id, photoId, buf);
+      return 'data:image/jpeg;base64,' + Buffer.from(buf).toString('base64');
+    }))
     .catch(fail);
   avatars.set(id, p);
   return p;
@@ -477,7 +661,6 @@ export async function chatAvatar() {
 const DATA_TITLE = DATA_CHANNEL;
 const DATA_FILE = 'air-purifier.json';
 let dataPeer = null;
-let dataMsgId = 0;
 
 // REQUEST BUDGET EXCEPTION: only on the first run on a device: the dialog list, and creating the channel if it is missing.
 async function ensureDataChannel() {
@@ -505,37 +688,98 @@ async function withDataChannel(fn) {
     // The stored channel was deleted: find or create it again, once.
     store.set('dataPeer', null);
     dataPeer = null;
-    dataMsgId = 0;
+    fileMsgIds.clear();
     return fn(await ensureDataChannel());
   }
 }
 
-const isDataFile = (m) => m?.media?.document?.attributes?.some((a) => a.fileName === DATA_FILE);
+const isDataFile = (m, name) => m?.media?.document?.attributes?.some((a) => a.fileName === name);
 
 // Returns the stored object, or null when nothing is stored yet.
-export function readSharedData() {
+export const readSharedData = () => readDataFile(DATA_FILE);
+export const writeSharedData = (obj) => writeDataFile(DATA_FILE, obj);
+
+// Other files of the same channel (e.g. the Statistics data); each file keeps its own message number.
+const fileMsgIds = new Map();
+const fileCopies = new Map(); // name -> { id, edit, text }: the last downloaded copy, so an unchanged file is not downloaded again
+export function readDataFile(name) {
   return withDataChannel(async (p) => {
-    const msgs = await client.getMessages(p, { limit: 20 });
-    const m = [...msgs].find(isDataFile);
-    if (!m) { dataMsgId = 0; return null; }
-    dataMsgId = m.id;
-    const buf = await client.downloadMedia(m, {});
-    return JSON.parse(new TextDecoder().decode(buf));
+    // Searched by the file name, so it is found however many files came after it; the newest files are the fallback.
+    let m = [...await client.getMessages(p, { search: name, filter: new Api.InputMessagesFilterDocument(), limit: 20 })].find((x) => isDataFile(x, name));
+    if (!m) m = [...await client.getMessages(p, { filter: new Api.InputMessagesFilterDocument(), limit: 50 })].find((x) => isDataFile(x, name));
+    if (!m) { fileMsgIds.set(name, 0); return null; }
+    fileMsgIds.set(name, m.id);
+    const edit = m.editDate || m.date;
+    const copy = fileCopies.get(name);
+    if (copy && copy.id === m.id && copy.edit === edit) return JSON.parse(copy.text);
+    // The download goes past invoke: its FLOOD_WAIT is noted here.
+    const buf = await client.downloadMedia(m, {}).catch((e) => { noteFlood(e); throw e; });
+    const text = new TextDecoder().decode(buf);
+    fileCopies.set(name, { id: m.id, edit, text });
+    return JSON.parse(text);
   });
 }
 
-export function writeSharedData(obj) {
+export function writeDataFile(name, obj) {
   return withDataChannel(async (p) => {
     const buf = Buffer.from(new TextEncoder().encode(JSON.stringify(obj)));
-    const file = () => new CustomFile(DATA_FILE, buf.length, '', buf);
-    if (dataMsgId) {
-      try { await client.editMessage(p, { message: dataMsgId, file: file(), forceDocument: true }); return; } catch (e) {
+    const file = () => new CustomFile(name, buf.length, '', buf);
+    const id = fileMsgIds.get(name);
+    fileCopies.delete(name);
+    if (id) {
+      try { await client.editMessage(p, { message: id, file: file(), forceDocument: true }); return; } catch (e) {
         if (e?.errorMessage !== 'MESSAGE_ID_INVALID') throw e;
       }
     }
     const m = await client.sendFile(p, { file: file(), forceDocument: true, workers: 1 });
-    dataMsgId = m.id;
+    fileMsgIds.set(name, m.id);
   });
+}
+
+// ---------- links ----------
+
+const chatUsername = () => {
+  const e = entities.get(String(info?.id));
+  return e?.username || e?.usernames?.find((u) => u.active)?.username || '';
+};
+
+// Link to a message of this chat, the same one Telegram gives for "Copy Message Link".
+export function messageLink(id) {
+  const u = chatUsername();
+  return u ? `https://t.me/${u}/${id}` : `https://t.me/c/${info.id}/${id}`;
+}
+
+// Message number when a link points into this chat, otherwise 0.
+export function chatMessageOf(url) {
+  let m = /^https?:\/\/t\.me\/c\/(\d+)\/(?:\d+\/)?(\d+)/i.exec(url);
+  if (m) return m[1] === info?.id ? Number(m[2]) : 0;
+  m = /^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/(?:\d+\/)?(\d+)\/?(?:[?#].*)?$/i.exec(url);
+  const u = chatUsername();
+  return m && u && m[1].toLowerCase() === u.toLowerCase() ? Number(m[2]) : 0;
+}
+
+// The tg:// address for a t.me link, so that it opens in the Telegram app; null for any other link.
+export function appLink(url) {
+  let m = /^https?:\/\/t\.me\/c\/(\d+)\/(?:\d+\/)?(\d+)/i.exec(url);
+  if (m) return `tg://privatepost?channel=${m[1]}&post=${m[2]}`;
+  m = /^https?:\/\/t\.me\/(?:\+|joinchat\/)([\w-]+)/i.exec(url);
+  if (m) return `tg://join?invite=${m[1]}`;
+  m = /^https?:\/\/t\.me\/addstickers\/([\w]+)/i.exec(url);
+  if (m) return `tg://addstickers?set=${m[1]}`;
+  m = /^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/(\d+)/i.exec(url);
+  if (m) return `tg://resolve?domain=${m[1]}&post=${m[2]}`;
+  m = /^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?(?:[?#].*)?$/i.exec(url);
+  if (m) return `tg://resolve?domain=${m[1]}`;
+  return null;
+}
+
+// Forwards messages of this chat to the private channel (DATA_CHANNEL).
+export async function saveMessages(ids) {
+  await withDataChannel((p) => client.forwardMessages(p, { messages: ids, fromPeer: peer }));
+}
+
+export async function deleteMessages(ids) {
+  await client.deleteMessages(peer, ids, { revoke: true });
 }
 
 export const usernameOf = (id) => {
@@ -565,6 +809,25 @@ export async function getCustomEmojiDocs(ids) {
 export async function getMyEmojiSets() {
   const r = await client.invoke(new Api.messages.GetEmojiStickers({ hash: bigInt(0) }));
   return (r.sets || []).map((s) => ({ id: s.id, accessHash: s.accessHash, thumbId: s.thumbDocumentId ? s.thumbDocumentId.toString() : null }));
+}
+
+// The user's recent reactions (up to 20), the same list Telegram shows first in its own emoji panel.
+export async function getRecentReactions() {
+  const r = await client.invoke(new Api.messages.GetRecentReactions({ limit: 20, hash: bigInt(0) }));
+  return (r.reactions || []).map((x) => (x.className === 'ReactionEmoji' ? { e: x.emoticon } : x.className === 'ReactionCustomEmoji' ? { c: x.documentId.toString() } : null)).filter(Boolean);
+}
+
+// Telegram's English emoji keywords: keyword -> emoji list (for the search in the emoji panel). Loaded once.
+let keywordsPromise = null;
+export function getEmojiKeywords() {
+  if (!keywordsPromise) {
+    keywordsPromise = client.invoke(new Api.messages.GetEmojiKeywords({ langCode: 'en' })).then((r) => {
+      const map = new Map();
+      for (const k of r.keywords || []) if (k.className === 'EmojiKeyword') map.set(k.keyword.toLowerCase(), k.emoticons);
+      return map;
+    }).catch(() => { keywordsPromise = null; return new Map(); });
+  }
+  return keywordsPromise;
 }
 
 export async function getEmojiSetDocs(set) {

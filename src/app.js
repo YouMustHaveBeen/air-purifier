@@ -1,13 +1,15 @@
 // Chat screen: feed, live updates, read tracking, counters, composer, reactions.
 import { T } from './texts.js';
+import { store } from './store.js';
 import { CHAT_TITLE, MAX_MY_REACTIONS } from './config.js';
 import * as tg from './telegram.js';
 import * as F from './filter.js';
 import * as CE from './customEmoji.js';
-import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, nameColor, reactionIcon, snippet } from './render.js';
-import { createEmojiPanel } from './emojiPanel.js';
+import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, nameColor, reactionIcon, rowContent, setColorSource, snippet } from './render.js';
+import { createEmojiPanel, vis as emojiVis } from './emojiPanel.js';
 import { openSettings } from './settings.js';
 import * as shared from './shared.js';
+import * as threads from './threads.js';
 
 // The window shows the chat title as Telegram has it; before the chat is found, the configured one.
 const title = () => tg.chatTitle() || CHAT_TITLE;
@@ -21,10 +23,17 @@ const input = $('#input');
 const coarse = matchMedia('(pointer: coarse)').matches;
 
 const nodes = new Map(); // id -> { el, sig }
+let feedReady = false; // the first load (down to the first unread message) is done and the feed is drawn
 const mediaUrls = new Map(); // message id -> object URL of the feed photo
+const docUrls = new Map(); // message id -> object URL of a loaded video, voice message or file
 let dividerId = null;
 let loadingOlder = false;
 let replyToId = null;
+let replyQuote = null; // a part of the message answered to quote in the reply: { text, offset } or null
+const revealed = new Set(); // masked messages the user has opened in this session
+let returnId = null; // message whose quote was tapped; the down arrow takes back to it
+let editId = null; // id of our own message being edited in the composer
+let editOrig = null; // its text and entities as they were, so formatting other than custom emoji survives the edit
 let pendingPhoto = null; // { bytes, url }
 let avail = { list: [], custom: false };
 
@@ -139,6 +148,64 @@ async function loadOlder() {
   }
 }
 
+// The totals count every message since their start: load the history that came while the app was closed.
+// REQUEST BUDGET EXCEPTION: pages of 100 back to the start of the count or to the last message looked at; at most 10 pages,
+// 40 once after the start of the count was moved earlier (the history since then is counted again); a load stopped by FLOOD_WAIT
+// runs again after the wait with the same limit.
+// Returns false only when FLOOD_WAIT stopped the load.
+let catchingUp = false;
+async function catchUpStats() {
+  if (catchingUp) return true;
+  catchingUp = true;
+  try {
+    F.tally();
+    const since = F.statsSince();
+    const upTo = F.statsUpTo();
+    const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+    const prevHeight = list.scrollHeight;
+    const prevTop = list.scrollTop;
+    let pages = 0;
+    let loaded = false;
+    const maxPages = store.get('statsBackfill') ? 40 : 10;
+    while (!F.state.reachedStart && pages++ < maxPages && !tg.floodLeft()) {
+      const oldest = F.get(F.state.minLoaded);
+      // The counters at the bottom count what is loaded, so loading also goes back to today's midnight.
+      const covered = F.state.minLoaded <= upTo || (oldest && oldest.date < since);
+      if (covered && (!oldest || oldest.date < midnight)) break;
+      await loadOlderRaw();
+      loaded = true;
+    }
+    if (loaded) {
+      await ensureParents();
+      render();
+      list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+      threads.check();
+    }
+    updateFabs();
+    // Stopped by FLOOD_WAIT: the load is not finished, it runs again when the wait is over (catchUpAfterStart).
+    if (tg.floodLeft()) return false;
+    F.markStatsCovered();
+    store.set('statsBackfill', false); // one attempt: a start date that cannot be reached does not repeat the load at every start
+  } catch {} finally { catchingUp = false; }
+  return !tg.floodLeft();
+}
+
+// The history for the totals after the start. If FLOOD_WAIT stopped it, it runs again after the wait. (The Statistics data is made on /admin, not here.)
+let catchUpDone = false;
+async function catchUpAfterStart() {
+  if (!catchUpDone) catchUpDone = await catchUpStats();
+  if (!catchUpDone) setTimeout(catchUpAfterStart, tg.floodLeft());
+}
+
+// Opened once with the link ending in #since=2026-12-02T15:17 (the time of this device): the count of the hidden starts from then.
+function applySinceLink() {
+  const m = /^#since=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})$/.exec(location.hash);
+  if (!m) return;
+  const sec = new Date(m[1]).getTime() / 1000;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (sec > 0 && sec < Date.now() / 1000) F.setStatsSince(sec);
+}
+
 async function loadUnreadReactions() {
   try {
     const items = await tg.getUnreadReactions();
@@ -208,6 +275,10 @@ function ctxFor(m) {
     parent: pid ? F.get(pid) : null,
     parentSender: pid && F.get(pid) ? senderFor(F.get(pid)) : '',
     parentMissing: pid ? F.isMissing(pid) : false,
+    // The message answered is by a hidden person (the reply is visible only with «Hide replies» off or by the list): the quote shows a small 🗑️.
+    // A hidden reply of a visible person is quoted as usual.
+    quoteText: m.replyTo?.quote && m.replyTo.quoteText ? m.replyTo.quoteText : '',
+    parentHidden: pid && F.get(pid) ? F.isHiddenUser(F.senderOf(F.get(pid))) : false,
     reactions: withoutHidden(tg.reactionsOf(m)),
     lang: svcStrings,
     myId: tg.myId(),
@@ -215,20 +286,22 @@ function ctxFor(m) {
     chatId: tg.chatId(),
     read: m.out && m.id <= outReadMax,
     rank: F.senderOf(m) ? rankOf(F.senderOf(m)) : '',
+    status: tg.statusOf(senderFor(m)),
   };
 }
 
 function sigOf(m, ctx) {
-  return JSON.stringify([m.editDate, m.message, ctx.reactions, ctx.parent ? ctx.parent.id : 0, ctx.parentMissing, ctx.read, ctx.rank, ctx.nameOf(ctx.senderId), ctx.parent ? ctx.nameOf(senderFor(ctx.parent)) : '']);
+  return JSON.stringify([m.editDate, m.message, ctx.reactions, ctx.parent ? ctx.parent.id : 0, ctx.parentMissing, ctx.parentHidden, ctx.quoteText, ctx.read, ctx.rank, ctx.status, tg.colorOf(ctx.senderId), ctx.nameOf(ctx.senderId), ctx.parent ? ctx.nameOf(senderFor(ctx.parent)) : '']);
 }
 
 function nodeFor(m) {
   const ctx = ctxFor(m);
-  const sig = sigOf(m, ctx);
+  const masked = m.className === 'Message' && F.isMasked(m.id) && !revealed.has(m.id);
+  const sig = sigOf(m, ctx) + (masked ? 'M' : '');
   const cached = nodes.get(m.id);
   if (cached && cached.sig === sig) return cached.el;
   if (m.media?.document && mediaKind(m) === 'sticker') CE.addDocs([m.media.document]);
-  const el = buildMessage(m, ctx);
+  const el = masked ? maskEl(m, ctx) : buildMessage(m, ctx);
   el.querySelectorAll('.av, .rav').forEach((av) => {
     avatarOf(av.dataset.uid, m.id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
   });
@@ -238,12 +311,61 @@ function nodeFor(m) {
     else mediaObserver.observe(photo);
   }
   readObserver.observe(el);
-  if (cached) readObserver.unobserve(cached.el);
+  if (cached) { readObserver.unobserve(cached.el); freeDoc(m.id); }
   nodes.set(m.id, { el, sig });
   return el;
 }
 
+// A message the AI found to answer a hidden person: a bubble with a lock emoji; a tap opens the text.
+function maskEl(m, ctx) {
+  const el = document.createElement('div');
+  el.dataset.id = m.id;
+  el.className = 'msg masked ' + (m.out ? 'out' : 'in');
+  const letter = [...(ctx.nameOf(ctx.senderId) || '?').trim()][0] || '?';
+  const av = m.out ? '' : `<div class="av" data-uid="${esc(ctx.senderId)}" style="background-color:${nameColor(ctx.senderId)}">${esc(letter.toUpperCase())}</div>`;
+  el.innerHTML = `${av}<div class="bubble">🔒</div>`;
+  return el;
+}
+
+// Day pills and the unread divider are kept between redraws like the messages, so an unchanged feed is not touched.
+const pills = new Map(); // day key -> pill
+function pillFor(dk, date) {
+  let pill = pills.get(dk);
+  if (!pill) {
+    pill = document.createElement('div');
+    pill.className = 'pill';
+    pills.set(dk, pill);
+  }
+  const label = dayLabel(date); // Today and Yesterday move at midnight
+  if (pill.textContent !== label) pill.textContent = label;
+  return pill;
+}
+let divider = null;
+function dividerEl() {
+  if (!divider) {
+    divider = document.createElement('div');
+    divider.className = 'divider';
+    divider.textContent = T.unreadDivider;
+  }
+  return divider;
+}
+
+// Puts the feed in the wanted order touching only what changed: a new message is inserted, a gone one removed,
+// the rest stays in place (a redraw of the whole list on every update was slow on a phone in a long session).
+function patchChildren(parent, wanted) {
+  const keep = new Set(wanted);
+  let cur = parent.firstChild;
+  for (const el of wanted) {
+    while (cur && cur !== el && !keep.has(cur)) { const next = cur.nextSibling; cur.remove(); cur = next; }
+    if (cur === el) { cur = cur.nextSibling; continue; }
+    parent.insertBefore(el, cur);
+  }
+  while (cur) { const next = cur.nextSibling; cur.remove(); cur = next; }
+}
+
 function render({ stick = true } = {}) {
+  // Nothing is drawn while the first load runs: a half-loaded feed would be scrolled and read in the wrong place.
+  if (!feedReady) return;
   // Only the live tail sticks to the bottom; a jump stretch keeps its place.
   const keepBottom = stick && !F.state.view && atBottom();
   const children = [topNote()];
@@ -254,28 +376,28 @@ function render({ stick = true } = {}) {
     const dk = dayKey(m.date);
     if (dk !== lastDay) {
       lastDay = dk;
-      const pill = document.createElement('div');
-      pill.className = 'pill';
-      pill.textContent = dayLabel(m.date);
-      children.push(pill);
+      children.push(pillFor(dk, m.date));
     }
-    if (id === dividerId) {
-      const d = document.createElement('div');
-      d.className = 'divider';
-      d.textContent = T.unreadDivider;
-      children.push(d);
-    }
+    if (id === dividerId) children.push(dividerEl());
     children.push(nodeFor(m));
   }
   // Forget nodes of messages that are gone or hidden now.
   const visible = new Set(ids);
-  for (const [id, n] of nodes) if (!visible.has(id)) { readObserver.unobserve(n.el); nodes.delete(id); }
-  msgsEl.replaceChildren(...children);
+  for (const [id, n] of nodes) {
+    if (visible.has(id)) continue;
+    readObserver.unobserve(n.el);
+    nodes.delete(id);
+    freeDoc(id);
+  }
+  const used = new Set(children);
+  for (const [dk, pill] of pills) if (!used.has(pill)) pills.delete(dk);
+  patchChildren(msgsEl, children);
   renderTopNote();
   CE.hydrate(msgsEl);
   if (keepBottom) scrollToBottom();
   updateFabs();
   updateHeaderDate();
+  refreshSelection();
 }
 
 // ---------- media ----------
@@ -315,13 +437,36 @@ async function openPhoto(id) {
     if (v.hidden) return;
     v.innerHTML = '';
     const img = new Image();
-    img.src = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+    if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+    viewerUrl = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+    img.src = viewerUrl;
     v.appendChild(img);
   } catch {}
 }
 
+// The full photo is released when the viewer closes: a phone keeps only a few of them in memory.
+let viewerUrl = null;
+function closeViewer() {
+  const v = $('#viewer');
+  v.hidden = true;
+  v.innerHTML = '';
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+}
+
+// A loaded video or file is released when its message leaves the feed or is drawn again (it then shows «Tap to load» again).
+function freeDoc(id) {
+  if (!docUrls.has(id)) return;
+  URL.revokeObjectURL(docUrls.get(id));
+  docUrls.delete(id);
+}
+
 async function openDoc(box, id) {
-  if (box.dataset.loaded) return;
+  if (box.dataset.loaded) {
+    // A round video has no controls: a tap pauses and resumes it.
+    const rv = box.classList.contains('round') && box.querySelector('video');
+    if (rv) { if (rv.paused) rv.play().catch(() => {}); else rv.pause(); }
+    return;
+  }
   box.dataset.loaded = '1';
   const m = F.get(id);
   const kind = box.dataset.kind;
@@ -330,11 +475,17 @@ async function openDoc(box, id) {
   try {
     const buf = await tg.downloadFull(m);
     const mime = m.media.document.mimeType || 'application/octet-stream';
+    // The message left the feed or was drawn again while loading: nothing shows this file any more.
+    if (!box.isConnected) return;
     const url = URL.createObjectURL(new Blob([buf], { type: mime }));
+    freeDoc(id);
+    docUrls.set(id, url);
     box.innerHTML = '';
+    box.classList.remove('vid');
+    if (!box.classList.contains('round')) box.style.aspectRatio = '';
     if (kind === 'video') {
       const v = document.createElement('video');
-      Object.assign(v, { src: url, controls: true, playsInline: true, autoplay: true });
+      Object.assign(v, { src: url, controls: !box.classList.contains('round'), playsInline: true, autoplay: true, loop: box.classList.contains('round') });
       box.appendChild(v);
     } else if (kind === 'voice') {
       const a = document.createElement('audio');
@@ -374,7 +525,7 @@ function scheduleRead() {
 
 // Marks as read what has been on screen; at the very bottom everything, hidden messages included.
 function applyRead() {
-  if (document.visibilityState !== 'visible' || $('#chat').hidden) return;
+  if (!feedReady || document.visibilityState !== 'visible' || $('#chat').hidden) return;
   const c = F.counters();
   const seenM = c.mentions.filter((id) => visibleNow.has(id));
   if (seenM.length) F.markMentionsSeen(seenM);
@@ -400,12 +551,21 @@ function setFab(id, count, show) {
   b.querySelector('i').textContent = count ? String(count) : '';
 }
 
+let unreadCount = 0; // from the last count, for the down button while scrolling
+const updateDownFab = () => setFab('#fab-down', unreadCount, !!F.state.view || !atBottom() || !!returnId);
+
 function updateFabs() {
+  if (F.tally()) shared.saveStats();
   const c = F.counters();
-  setFab('#fab-hidden', c.hidden, c.hidden > 0);
+  setFab('#fab-day', c.day, c.day > 0);
+  setFab('#fab-mine', c.mine, F.getShowMine() && c.mine > 0);
+  if (recent && !$('#settings').hidden) renderRecent(); // the numbers of Recent follow the new messages while the settings are open
+  setFab('#fab-hm', c.hidden, c.hidden > 0);
+  setFab('#fab-hr', c.hiddenReplies, c.hiddenReplies > 0);
   setFab('#fab-reactions', c.reactions.length, c.reactions.length > 0);
   setFab('#fab-mentions', c.mentions.length, c.mentions.length > 0);
-  setFab('#fab-down', c.unread.length, !!F.state.view || !atBottom());
+  unreadCount = c.unread.length;
+  updateDownFab();
   document.title = c.unread.length ? `(${c.unread.length}) ${title()}` : title();
   if ('setAppBadge' in navigator) {
     (c.unread.length ? navigator.setAppBadge(c.unread.length) : navigator.clearAppBadge()).catch(() => {});
@@ -456,17 +616,170 @@ function renderPinbar() {
   if (!$('#pinlist').hidden) openPinlist();
 }
 
-function openPinlist() {
+// A dropdown of messages under the header: the pinned ones, or my messages of today (title and time instead of the date).
+function openPinlist(msgs = pinned, title = svcStrings.PinnedMessages || '', withTime = false, full = false, clickable = !full) {
   const box = $('#pinlist');
-  box.innerHTML = `<h4>${esc(svcStrings.PinnedMessages || '')}</h4>` + pinned.map((m) => {
+  box.classList.toggle('full', full);
+  box.classList.toggle('static', !clickable);
+  box.innerHTML = (title ? `<h4>${esc(title)}</h4>` : '') + msgs.map((m) => {
     const uid = senderFor(m);
-    return `<button class="pr" data-id="${m.id}"><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(dayLabel(m.date))}</small><span>${esc(snippet(m))}</span></span></button>`;
+    const when = withTime ? new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : dayLabel(m.date);
+    const go = clickable ? ` data-id="${m.id}"` : '';
+    return `<button class="pr"${go}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}</small>${rowContent(m, full)}</span></button>`;
   }).join('');
   box.querySelectorAll('.av').forEach((av) => {
     avatarOf(av.dataset.uid)
       .then((url) => { if (url) av.style.backgroundImage = `url("${url}")`; });
   });
   box.hidden = false;
+}
+
+// A window with a list of messages (from the settings or from the three leaders of Recent); a row leads to the message in the chat.
+// withNames: the line shows the author before the date.
+function openMessageList(msgs, readOnly, withNames) {
+  if (!msgs.length) return;
+  const sheet = $('#sheet');
+  sheet.classList.add('dlg');
+  sheet.innerHTML = '<div class="from-list">' + msgs.map((m) => {
+    const uid = senderFor(m);
+    const clock = new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const at = `${dayLabel(m.date)} ${clock}`;
+    const when = withNames ? `${(m.out ? tg.myName() : whoName(uid)) || ''} · ${at}` : at;
+    return `<button class="pr"${readOnly ? '' : ` data-id="${m.id}"`}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}</small>${rowContent(m, true)}</span></button>`;
+  }).join('') + `</div><div class="btns"><button data-x="x">${esc(T.cancel)}</button></div>`;
+  sheet.querySelectorAll('.av').forEach((av) => { avatarOf(av.dataset.uid).then((url) => { if (url) av.style.backgroundImage = `url("${url}")`; }); });
+  $('#overlay').hidden = false;
+  sheet.hidden = false;
+  const close = () => {
+    sheet.onclick = null;
+    sheet.hidden = true;
+    sheet.classList.remove('dlg');
+    $('#overlay').hidden = true;
+  };
+  sheet.onclick = (e) => {
+    const row = e.target.closest('.pr[data-id]');
+    if (row) {
+      close();
+      $('#settings').hidden = true;
+      $('#chat').hidden = false;
+      jumpTo(Number(row.dataset.id));
+    } else if (e.target.closest('[data-x]')) close();
+  };
+}
+
+// ---------- Recent (settings): Today, Yesterday, Week ----------
+
+const DAY_S = 86400;
+const dayStart = (offset) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + offset); return d.getTime() / 1000; };
+const PERIODS = {
+  today: () => [dayStart(0), Infinity],
+  yesterday: () => [dayStart(-1), dayStart(0)],
+  week: () => [dayStart(-7), dayStart(0)],
+};
+const PERIOD_WORD = { today: 'today', yesterday: 'yesterday', week: 'during the week' };
+let recentPeriod = 'today';
+let recent = null; // the counters of the chosen period
+let weekPromise = null; // the load of the earlier days: one at a time, shared by every wait
+let renderSeq = 0;
+let avatarSeq = 0;
+
+// The days before today are loaded outside the feed (the feed does not grow): pages of 100 back to the start of the week.
+// REQUEST BUDGET EXCEPTION: up to 30 pages once, only when Yesterday or Week is chosen in the settings.
+function loadWeek() {
+  if (weekPromise) return weekPromise;
+  weekPromise = (async () => {
+    const from = dayStart(-7);
+    let offset = Number.isFinite(F.state.minLoaded) ? F.state.minLoaded : 0;
+    for (let page = 0; page < 30; page++) {
+      const oldest = F.get(offset);
+      if (oldest && oldest.date < from) break;
+      const batch = await tg.getHistory({ offsetId: offset, limit: 100 });
+      if (!batch.length) break;
+      F.add(batch, { timeline: false });
+      offset = Math.min(...batch.map((m) => m.id));
+      if (batch.length < 100 || batch.some((m) => m.date < from)) break;
+    }
+    await ensureParents();
+    return true;
+  })().catch(() => { weekPromise = null; return false; });
+  return weekPromise;
+}
+
+// Blank rows while the numbers of a period are not ready: no half-counted numbers.
+function clearRecent() {
+  recent = null;
+  for (const id of ['#td-day', '#td-top', '#td-mine', '#td-hm']) $(id).hidden = true;
+}
+
+function renderRecent() {
+  const [from, to] = PERIODS[recentPeriod]();
+  const c = F.periodStats(from, to, tg.chatId());
+  recent = c;
+  const when = PERIOD_WORD[recentPeriod];
+  const rows = [
+    ['#td-day', c.day],
+    ['#td-mine', c.mine], ['#td-hm', c.hidden],
+  ];
+  for (const [id, n] of rows) {
+    $(id).querySelector('b').textContent = n ? String(n) : '';
+    $(id).hidden = !n;
+  }
+  // The share of the hidden messages in all messages of the period: after the words, as in the settings.
+  const pct = (n) => (n && c.day ? ` (${Math.round((n / c.day) * 100)}%)` : '');
+  $('#td-hm .lbl').textContent = T.lblHm + pct(c.hidden);
+  for (const [id, f] of [['#td-top', T.avgTop]]) {
+    const text = f(when);
+    $(id).querySelector('.hint').textContent = text;
+    $(id).title = text;
+  }
+  // The three most active authors: avatar and number each; a tap on one opens his messages of the period.
+  const seq = ++avatarSeq;
+  $('#td-top').hidden = !c.tops.length;
+  $('#td-top').querySelectorAll('.lead').forEach((el, i) => {
+    const t = c.tops[i];
+    el.hidden = !t;
+    if (!t) return;
+    const [who, n] = t;
+    el.dataset.who = who;
+    el.querySelector('b').textContent = String(n);
+    const av = el.querySelector('.av');
+    const uid = who === 'me' ? tg.myId() : who === 'chat' ? tg.chatId() : who;
+    av.style.backgroundImage = '';
+    av.style.backgroundColor = nameColor(uid);
+    // No picture: the first letter of the name, as on the avatars in the chat.
+    av.textContent = [...((who === 'me' ? tg.myName() : whoName(uid)) || '?').trim()][0]?.toUpperCase() || '?';
+    avatarOf(uid).then((url) => { if (url && seq === avatarSeq) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
+  });
+}
+
+async function showRecent() {
+  const seq = ++renderSeq;
+  if (recentPeriod !== 'today') {
+    clearRecent();
+    const ok = await loadWeek();
+    if (seq !== renderSeq || !ok) return;
+  }
+  renderRecent();
+}
+
+const periodMessages = (ids) => ids.map((id) => F.get(id)).filter(Boolean);
+
+function wireRecent() {
+  $('#recent-period').addEventListener('change', (e) => { recentPeriod = e.target.value; showRecent(); });
+  $('#td-day').addEventListener('click', () => {
+    if (!recent?.firstDay) return;
+    $('#settings').hidden = true;
+    $('#chat').hidden = false;
+    jumpTo(recent.firstDay);
+  });
+  $('#td-top').addEventListener('click', (e) => {
+    const who = e.target.closest('.lead')?.dataset.who;
+    if (who) openMessageList(periodMessages(recent.dayIds).filter((m) => F.authorKey(m) === who), false, 'author');
+  });
+  $('#td-mine').addEventListener('click', () => openMessageList(periodMessages(recent?.mineIds || [])));
+  // The explanation of the row of the three leaders shows under it on a long press.
+  const toggleHint = (row) => { const h = row.querySelector('.hint'); if (h) h.hidden = !h.hidden; };
+  longPress($('#settings'), '#td-top', toggleHint);
 }
 
 function closePinlist() {
@@ -531,16 +844,21 @@ async function pickSearchAuthor() {
   const load = async () => {
     const my = ++seq;
     try {
-      const members = (await tg.searchMembers(sheet.querySelector('#from-q').value.trim())).filter((u) => !F.isHiddenUser(u.id));
+      const query = sheet.querySelector('#from-q').value.trim();
+      const members = (await tg.searchMembers(query)).filter((u) => !F.isHiddenUser(u.id));
+      // The group itself comes first: that is how an anonymous admin's messages are signed.
+      if (title().toLowerCase().includes(query.toLowerCase())) members.unshift({ id: tg.chatId(), name: title(), username: '' });
       if (my !== seq) return;
-      list.innerHTML = members.map((u) => `<button class="row from-row" data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span class="rav-big" data-uid="${esc(u.id)}" style="background-color:${nameColor(u.id)}">${esc(([...u.name.trim()][0] || '?').toUpperCase())}</span><span><b>${esc(u.name)}</b>${u.username ? `<small>@${esc(u.username)}</small>` : ''}</span></button>`).join('');
-      list.querySelectorAll('.rav-big').forEach((av) => tg.avatar(av.dataset.uid).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } }));
+      list.innerHTML = members.map((u) => `<button class="row from-row" data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span class="rav-big" data-uid="${esc(u.id)}" style="background-color:${nameColor(u.id)}">${esc(([...u.name.trim()][0] || '?').toUpperCase())}</span><span><b>${esc(u.name)}</b>${u.username ? `<small data-tg="${esc(u.username)}">@${esc(u.username)}</small>` : ''}</span></button>`).join('');
+      list.querySelectorAll('.rav-big').forEach((av) => avatarOf(av.dataset.uid).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } }));
     } catch {}
   };
   let t = null;
   sheet.querySelector('#from-q').addEventListener('input', () => { clearTimeout(t); t = setTimeout(load, 300); });
   sheet.onclick = (e) => {
     if (e.target.closest('[data-x="cancel"]')) { sheet.onclick = null; closeFloating(); return; }
+    const tgl = e.target.closest('[data-tg]');
+    if (tgl) { location.href = `tg://resolve?domain=${tgl.dataset.tg}`; return; }
     const r = e.target.closest('.from-row');
     if (!r) return;
     sheet.onclick = null;
@@ -552,24 +870,58 @@ async function pickSearchAuthor() {
   sheet.querySelector('#from-q').focus();
 }
 
+const searchRow = (m) => `<button class="sr" data-id="${m.id}"><b>${esc(m.out ? tg.myName() : whoName(senderFor(m)))}</b><small>${esc(dayLabel(m.date))} ${new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</small>${rowContent(m)}</button>`;
+const searchVisible = (list) => list.filter((m) => !F.isHiddenUser(F.senderOf(m)) && !(F.has(m.id) && F.isHidden(m.id)));
+let searchMore = null; // { q, from, offsetId } while there may be older results
+let searchLoading = false;
+
 async function runSearch() {
   const q = $('#search-input').value.trim();
   const box = $('#search-res');
   const seq = ++searchSeq;
+  searchMore = null;
   if (!q && !searchFrom) { box.hidden = true; $('#search-list').innerHTML = ''; return; }
   try {
     const r = await tg.searchMessages(q, { fromId: searchFrom?.id });
-    const found = r.list.filter((m) => !F.isHiddenUser(F.senderOf(m)) && !(F.has(m.id) && F.isHidden(m.id)));
+    const found = searchVisible(r.list);
     if (seq !== searchSeq) return;
     $('#search-head').innerHTML = (searchFrom ? `<div class="from-chip"><span>${esc(T.from + searchFrom.name)}</span><button id="from-x">✕</button></div>` : '')
       + `<div class="found-n">${esc(T.foundCount + r.total)}</div>`;
     $('#search-list').innerHTML = found.length
-      ? found.map((m) => `<button class="sr" data-id="${m.id}"><b>${esc(m.out ? tg.myName() : whoName(senderFor(m)))}</b><small>${esc(dayLabel(m.date))} ${new Date(m.date * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}</small><span>${esc(snippet(m))}</span></button>`).join('')
+      ? found.map(searchRow).join('')
       : `<div class="sr-none">${esc(T.nothingFound)}</div>`;
     if (!found.length) $('#search-head').querySelector('.found-n')?.remove();
+    if (r.rawCount >= 50) searchMore = { q, from: searchFrom?.id, offsetId: r.lastId };
     box.hidden = false;
     box.scrollTop = 0;
+    fillSearch(seq);
   } catch {}
+}
+
+// While the list is at its end (also when the rows shown, the hidden ones left out, do not fill it and there is nothing to scroll), the next page is loaded, at most 20 pages in a row.
+async function fillSearch(seq) {
+  const box = $('#search-res');
+  for (let page = 0; page < 20 && searchMore && seq === searchSeq && box.scrollTop + box.clientHeight >= box.scrollHeight - 200; page++) {
+    const before = searchMore;
+    await searchNextPage();
+    if (searchMore === before) break;
+  }
+}
+
+// REQUEST BUDGET EXCEPTION: the next 50 results, when the list of results is scrolled to its end.
+async function searchNextPage() {
+  if (!searchMore || searchLoading) return;
+  searchLoading = true;
+  const seq = searchSeq;
+  const more = searchMore;
+  try {
+    const r = await tg.searchMessages(more.q, { fromId: more.from, offsetId: more.offsetId });
+    if (seq !== searchSeq) return;
+    const rows = searchVisible(r.list);
+    if (rows.length) $('#search-list').querySelector('.sr-none')?.remove();
+    $('#search-list').insertAdjacentHTML('beforeend', rows.map(searchRow).join(''));
+    searchMore = r.rawCount >= 50 ? { ...more, offsetId: r.lastId } : null;
+  } catch {} finally { searchLoading = false; }
 }
 
 // ---------- reactions ----------
@@ -610,18 +962,29 @@ function reactedAt(ts) {
   return f('formatDateAtTime', date, time);
 }
 
+const HEART = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 7.5 2.6c0 5.4-7.5 10-7.5 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+
+// Rows "avatar, name, time of the reaction, emoji" for the window and for the expanded menu.
+function reactorsHtml(rows) {
+  return rows.map((r) => `<div class="row who"><span class="av" data-uid="${esc(r.id)}" style="background-color:${nameColor(r.id)}">${esc([...(r.name || '?')][0])}</span><span class="wt"><b>${esc(r.name)}</b><small>${HEART}${esc(reactedAt(r.date))}</small></span><span class="r">${reactionIcon(r.key)}</span></div>`).join('');
+}
+
+function hydrateReactors(root, id) {
+  root.querySelectorAll('.av').forEach((av) => {
+    avatarOf(av.dataset.uid, id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
+  });
+  CE.hydrate(root);
+}
+
 async function showWhoReacted(id) {
   try {
     const rows = (await tg.getReactionsList(id)).filter((r) => !F.isHiddenUser(r.id));
     const sheet = $('#sheet');
     sheet.classList.add('whopop');
-    sheet.innerHTML = rows.map((r) => `<div class="row who"><span class="av" data-uid="${esc(r.id)}" style="background-color:${nameColor(r.id)}">${esc([...(r.name || '?')][0])}</span><span class="wt"><b>${esc(r.name)}</b><small><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 7.5 2.6c0 5.4-7.5 10-7.5 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>${esc(reactedAt(r.date))}</small></span><span class="r">${reactionIcon(r.key)}</span></div>`).join('');
-    sheet.querySelectorAll('.av').forEach((av) => {
-      avatarOf(av.dataset.uid, id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
-    });
+    sheet.innerHTML = reactorsHtml(rows);
+    hydrateReactors(sheet, id);
     $('#overlay').hidden = false;
     sheet.hidden = false;
-    CE.hydrate(sheet);
   } catch {}
 }
 
@@ -636,7 +999,7 @@ async function openProfile(uid, x, y) {
   const letter = [...(name || '?').trim()][0] || '?';
   sheet.innerHTML = `<div class="prof">
     <div class="prof-ph" style="background-color:${nameColor(uid)}">${esc(letter.toUpperCase())}</div>
-    <div class="prof-name">${esc(name)}</div>${user ? `<div class="prof-user">@${esc(user)}</div>` : ''}
+    <div class="prof-name">${esc(name)}</div>${user ? `<a class="prof-user" href="tg://resolve?domain=${esc(user)}">@${esc(user)}</a>` : ''}
     <label class="prof-l" for="prof-note">${esc(T.myNote)}</label>
     <textarea id="prof-note" rows="3" placeholder="${esc(T.myNoteHint)}"></textarea></div>`;
   const ta = sheet.querySelector('#prof-note');
@@ -671,6 +1034,19 @@ function quickReactionKeys() {
   return avail.list.slice(0, 7).map((e) => 'e:' + e);
 }
 
+const ICONS = {
+  reply: '<path d="M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  fwd: '<path d="m15 7 5 5-5 5M20 12H10a6 6 0 0 0-6 6"/>',
+  sel: '<circle cx="12" cy="12" r="8"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+  save: '<path d="M6 4h12v16l-6-4-6 4z"/>',
+  del: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
+  heart: '<path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.5A4 4 0 0 1 19 10c0 5.5-7 10-7 10z"/>',
+};
+const icon = (k) => `<svg class="mi" viewBox="0 0 24 24">${ICONS[k]}</svg>`;
+
 function openMenu(id) {
   const m = F.get(id);
   const el = nodes.get(id)?.el;
@@ -685,17 +1061,114 @@ function openMenu(id) {
     if (avail.list.length > 7 || avail.custom) h += '<button class="more">⌄</button>';
     h += '</div>';
   }
-  h += `<div class="menu-items"><button data-a="reply"><span>↩</span>${esc(T.reply)}</button>`;
-  if (m.message) h += `<button data-a="copy"><span>⧉</span>${esc(T.copy)}</button>`;
+  h += `<div class="menu-items"><button data-a="reply">${icon('reply')}${esc(T.reply)}</button>`;
+  if (m.message) h += `<button data-a="copy">${icon('copy')}${esc(T.copy)}</button>`;
+  h += `<button data-a="copylink">${icon('link')}${esc(T.copyLink)}</button>`;
+  h += `<button data-a="forward">${icon('fwd')}${esc(T.forward)}</button>`;
+  h += `<button data-a="select">${icon('sel')}${esc(T.select)}</button>`;
+  h += `<button data-a="save">${icon('save')}${esc(T.save)}</button>`;
+  if (m.out && m.className === 'Message') {
+    const kind = mediaKind(m);
+    if ((!kind || kind === 'photo') && Date.now() / 1000 - m.date < 172800) h += `<button data-a="edit">${icon('edit')}${esc(T.edit)}</button>`;
+    h += `<button data-a="delete" class="danger">${icon('del')}${esc(T.remove)}</button>`;
+  }
+  const total = (m.reactions?.results || []).reduce((n, r) => n + (r.count || 0), 0);
+  if (total) h += `<button data-a="rx" class="menu-rx">${icon('heart')}${total} ${esc(total === 1 ? T.reactionOne : T.reactionMany)}<i class="rx-avs"></i></button>`;
   h += '</div>';
   menu.innerHTML = h;
+  menu._rows = null;
+  menu._rowsP = null;
   menu.dataset.id = id;
   $('#overlay').hidden = false;
   menu.hidden = false;
   const rect = el.getBoundingClientRect();
   const top = Math.min(Math.max(rect.bottom + 6, 70), window.innerHeight - menu.offsetHeight - 10);
   menu.style.top = `${Math.max(10, top)}px`;
+  if (total) {
+    menu._rowsP = tg.getReactionsList(id);
+    menu._rowsP.then((rows) => {
+      rows = rows.filter((r) => !F.isHiddenUser(r.id));
+      menu._rows = rows;
+      const box = menu.querySelector('.rx-avs');
+      if (!box || menu.dataset.id !== String(id)) return;
+      box.innerHTML = [...new Set(rows.map((r) => r.id))].slice(0, 3).map((u) => `<span class="rav" data-uid="${esc(u)}" style="background-color:${nameColor(u)}"></span>`).join('');
+      box.querySelectorAll('.rav').forEach((a) => avatarOf(a.dataset.uid, id).then((url) => { if (url) a.style.backgroundImage = `url("${url}")`; }));
+    }).catch(() => {});
+  }
   CE.hydrate(menu);
+}
+
+// The bottom row of the menu opens into the full list of who reacted, in the same window.
+async function expandMenuReactions(id) {
+  const menu = $('#menu');
+  if (!menu._rows) {
+    menu.innerHTML = `<div class="menu-items menu-list"><div class="row">${esc(T.loading)}</div></div>`;
+    try { await menu._rowsP; } catch {}
+    if (menu.dataset.id !== String(id)) return;
+  }
+  const rows = menu._rows || [];
+  menu.innerHTML = `<div class="menu-items menu-list">${reactorsHtml(rows)}</div>`;
+  hydrateReactors(menu, id);
+  const top = Math.min(Math.max(parseFloat(menu.style.top) || 70, 10), window.innerHeight - menu.offsetHeight - 10);
+  menu.style.top = `${Math.max(10, top)}px`;
+}
+
+// Opens the Telegram app with a window to pick who to send the text and the link to.
+function forwardToTelegram(ids) {
+  // The window takes one link; the links of the other messages go into the text.
+  const texts = ids.map((i, k) => [F.get(i)?.message || '', k ? tg.messageLink(i) : ''].filter(Boolean).join('\n')).filter(Boolean).join('\n\n');
+  location.href = `tg://msg_url?url=${encodeURIComponent(tg.messageLink(ids[0]))}&text=${encodeURIComponent(texts)}`;
+}
+
+async function saveToChannel(ids) {
+  try {
+    await tg.saveMessages(ids);
+    toast(T.saved);
+  } catch {
+    toast(T.saveError);
+  }
+}
+
+// ---------- select mode ----------
+
+const selected = new Set();
+let selecting = false;
+
+const selectable = (id) => F.get(id)?.className === 'Message';
+
+function startSelect(id) {
+  selecting = true;
+  selected.clear();
+  if (id && selectable(id)) selected.add(id);
+  refreshSelection();
+}
+
+function endSelect() {
+  selecting = false;
+  selected.clear();
+  refreshSelection();
+}
+
+function toggleSelected(id) {
+  if (!selectable(id)) return;
+  if (selected.has(id)) selected.delete(id); else selected.add(id);
+  if (!selected.size) { endSelect(); return; }
+  refreshSelection();
+}
+
+function refreshSelection() {
+  document.body.classList.toggle('selecting', selecting);
+  for (const [id, n] of nodes) n.el.classList.toggle('sel', selected.has(id));
+  const bar = $('#selbar');
+  bar.hidden = !selecting;
+  if (!selecting) return;
+  $('#sel-count').textContent = T.selected + selected.size;
+  const own = [...selected].every((i) => F.get(i)?.out);
+  const btn = (k, text) => { const b = bar.querySelector(`[data-s="${k}"]`); b.textContent = text; return b; };
+  btn('copy', T.copy);
+  btn('forward', T.forward);
+  btn('save', T.save);
+  btn('delete', T.remove).hidden = !own;
 }
 
 function expandReactions(id) {
@@ -707,6 +1180,7 @@ function expandReactions(id) {
   createEmojiPanel(box, {
     standard: avail.list.length ? [avail.list] : [],
     custom: avail.custom,
+    restrict: true,
     onPick: (p) => { closeFloating(); toggleReaction(id, p.e ? 'e:' + p.e : 'c:' + p.c); },
   });
 }
@@ -758,16 +1232,99 @@ function clearComposer() {
   input.innerHTML = '';
   savedRange = null;
   setReply(null);
+  setEdit(null);
   setPhotoAttachment(null);
 }
 
-function setReply(id) {
+// Puts one of our own messages back into the composer; sending then saves the change instead of posting.
+function setEdit(id) {
+  editId = id;
+  const bar = $('#edit-bar');
+  if (!id) { bar.hidden = true; return; }
+  const m = F.get(id);
+  if (!m) { editId = null; return; }
+  setReply(null);
+  setPhotoAttachment(null);
+  input.innerHTML = '';
+  const text = m.message || '';
+  editOrig = { text, entities: (m.entities || []).filter((e) => e.className !== 'MessageEntityCustomEmoji') };
+  const ents = (m.entities || []).filter((e) => e.className === 'MessageEntityCustomEmoji').sort((a, b) => a.offset - b.offset);
+  let pos = 0;
+  for (const e of ents) {
+    if (e.offset < pos) continue;
+    if (e.offset > pos) input.append(document.createTextNode(text.slice(pos, e.offset)));
+    const span = document.createElement('span');
+    span.className = 'ce';
+    span.contentEditable = 'false';
+    span.dataset.ce = e.documentId.toString();
+    span.dataset.alt = text.slice(e.offset, e.offset + e.length);
+    input.append(span);
+    pos = e.offset + e.length;
+  }
+  if (pos < text.length) input.append(document.createTextNode(text.slice(pos)));
+  CE.hydrate(input);
+  $('#edit-name').textContent = T.editing;
+  $('#edit-text').textContent = snippet(m);
+  bar.hidden = false;
+  input.focus();
+}
+
+// Entities of the original text (bold, links, mentions...) moved to where their text is now: what lies before the changed part stays,
+// what lies after it shifts, and what overlaps the changed part is dropped.
+function keptEntities(orig, text) {
+  if (!orig) return [];
+  const a = orig.text;
+  let pre = 0;
+  while (pre < a.length && pre < text.length && a[pre] === text[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < text.length - pre && a[a.length - 1 - suf] === text[text.length - 1 - suf]) suf++;
+  const delta = text.length - a.length;
+  const out = [];
+  for (const e of orig.entities) {
+    const end = e.offset + e.length;
+    let offset;
+    if (end <= pre) offset = e.offset;
+    else if (e.offset >= a.length - suf) offset = e.offset + delta;
+    else if (e.offset <= pre && end >= a.length - suf) { out.push(Object.assign(Object.create(Object.getPrototypeOf(e)), e, { length: e.length + delta })); continue; } // the change is inside it: it stretches
+    else continue;
+    out.push(Object.assign(Object.create(Object.getPrototypeOf(e)), e, { offset }));
+  }
+  return out;
+}
+
+function confirmDelete(ids) {
+  const sheet = $('#sheet');
+  sheet.classList.add('dlg');
+  sheet.innerHTML = `<h4>${esc(T.removeConfirm)}</h4><div class="btns"><button data-x="cancel">${esc(T.cancel)}</button><button data-x="yes" class="danger">${esc(T.remove)}</button></div>`;
+  $('#overlay').hidden = false;
+  sheet.hidden = false;
+  sheet.onclick = async (e) => {
+    const x = e.target.closest('[data-x]')?.dataset.x;
+    if (!x) return;
+    sheet.onclick = null;
+    closeFloating();
+    if (x !== 'yes') return;
+    try {
+      await tg.deleteMessages(ids);
+      if (ids.includes(editId)) clearComposer();
+      F.remove(ids);
+      if (selecting) endSelect();
+      render();
+    } catch {
+      toast(T.deleteError);
+    }
+  };
+}
+
+function setReply(id, quote = null) {
+  if (id && editId) { editId = null; $('#edit-bar').hidden = true; input.innerHTML = ''; }
   replyToId = id;
+  replyQuote = id ? quote : null;
   const bar = $('#reply-bar');
   if (!id) { bar.hidden = true; return; }
   const m = F.get(id);
   $('#reply-name').textContent = T.replyTo + (m.out ? tg.myName() : whoName(senderFor(m)));
-  $('#reply-text').textContent = snippet(m);
+  $('#reply-text').textContent = replyQuote ? replyQuote.text.replace(/\s+/g, ' ') : snippet(m);
   bar.hidden = false;
   if (!coarse) input.focus();
 }
@@ -800,12 +1357,30 @@ async function send() {
   if (sending) return;
   const { text, entities } = serialize();
   if (!text && !pendingPhoto) return;
+  if (editId) {
+    // An empty caption is fine for a photo; a text message must keep some text.
+    if (!text && mediaKind(F.get(editId)) !== 'photo') { toast(T.emptyEdit); return; }
+    sending = true;
+    $('#send').disabled = true;
+    try {
+      const m = await tg.editText(editId, text, [...entities, ...keptEntities(editOrig, text)]);
+      clearComposer();
+      if (m) F.add([m]);
+      render();
+    } catch {
+      toast(T.sendError);
+    } finally {
+      sending = false;
+      $('#send').disabled = false;
+    }
+    return;
+  }
   sending = true;
   $('#send').disabled = true;
   try {
     const m = pendingPhoto
       ? await tg.sendPhoto(pendingPhoto.bytes, text, entities, replyToId)
-      : await tg.sendText(text, entities, replyToId);
+      : await tg.sendText(text, entities, replyToId, replyQuote);
     clearComposer();
     F.state.view = null; // the sent message is at the bottom of the live feed
     if (m) {
@@ -841,7 +1416,19 @@ async function flushFetch() {
     F.add(got);
     await ensureParents();
     render();
+    threads.check();
   } catch {}
+}
+
+// A new message taken from the update as is: the same steps as after asking for it by id.
+let showNewChain = Promise.resolve();
+function showNew(m) {
+  F.add([m]);
+  showNewChain = showNewChain.then(async () => {
+    await ensureParents();
+    render();
+    threads.check();
+  }).catch(() => {});
 }
 
 function handleUpdate(u) {
@@ -854,7 +1441,11 @@ function handleUpdate(u) {
       break;
     case 'UpdateNewChannelMessage':
     case 'UpdateNewMessage':
-      if (tg.isOurPeer(u.message?.peerId)) queueFetch(u.message.id);
+      if (tg.isOurPeer(u.message?.peerId)) {
+        // The update carries the message itself: it is not asked for again when it can be shown as it came.
+        const m = tg.fromUpdate(u.message);
+        if (m) showNew(m); else queueFetch(u.message.id);
+      }
       break;
     case 'UpdateShortChatMessage':
       if (tg.isOurChatId(u.chatId)) queueFetch(u.id);
@@ -898,7 +1489,13 @@ function handleUpdate(u) {
 
 // Catch-up after the app was in the background or the connection dropped: updates may have been missed.
 let syncing = false;
+let syncLater = null;
 async function sync() {
+  // While Telegram asks to wait (FLOOD_WAIT) the catch-up waits; the live updates keep coming.
+  if (tg.floodLeft()) {
+    if (!syncLater) syncLater = setTimeout(() => { syncLater = null; sync(); }, tg.floodLeft());
+    return;
+  }
   if (syncing) return;
   syncing = true;
   try {
@@ -913,7 +1510,9 @@ async function sync() {
     if (all.length && Math.min(...all.map((m) => m.id)) > top + 1 && pages >= 5) {
       // Too far behind to stitch the gap: start the feed from the fresh messages.
       F.reset();
+      weekPromise = null; // the earlier days are gone from the cache and have to be loaded again
       nodes.clear();
+      for (const id of [...docUrls.keys()]) freeDoc(id);
     }
     F.add(all);
     const rs = await tg.getReadState();
@@ -927,6 +1526,18 @@ async function sync() {
   }
 }
 
+// Every 30 seconds while the app is on screen, in case a live update was lost: one light request for the read marks and
+// the newest message id; the history is loaded (sync) only when a newer message than the loaded ones exists.
+async function poll() {
+  if (syncing || tg.floodLeft()) return;
+  try {
+    const rs = await tg.getReadState();
+    if (rs.readInboxMaxId > F.state.readMax) { F.state.readMax = rs.readInboxMaxId; updateFabs(); }
+    setOutRead(rs.readOutboxMaxId);
+    if (rs.topMessage > F.maxId()) sync();
+  } catch {}
+}
+
 function updateStatus() {
   $('#chat-status').textContent = !navigator.onLine ? T.waitingNetwork : tg.isConnected() ? '' : T.connecting;
 }
@@ -938,17 +1549,29 @@ function wire() {
     updateHeaderDate();
     if (list.scrollTop < 400) loadOlder();
     if (F.state.view && list.scrollHeight - list.scrollTop - list.clientHeight < 400) loadNewer();
-    updateFabs();
+    // Scrolling changes only whether the down button shows; the counters follow the data (and the read mark, after scrolling stops).
+    updateDownFab();
     scheduleRead();
   }, { passive: true });
 
   let clickTimer = null;
+  // A link to a message of this chat opens here; any other Telegram link opens in the Telegram app.
+  const openLink = (href) => {
+    const msg = tg.chatMessageOf(href);
+    if (msg) { jumpTo(msg); return true; }
+    const app = tg.appLink(href);
+    if (app) { location.href = app; return true; }
+    return false;
+  };
   msgsEl.addEventListener('click', (e) => {
     const t = e.target;
-    if (t.closest('a')) return;
     const msgEl = t.closest('[data-id]');
     if (!msgEl) return;
     const id = Number(msgEl.dataset.id);
+    if (selecting) { toggleSelected(id); return; }
+    if (t.closest('.masked')) { revealed.add(id); render({ stick: false }); return; }
+    const link = t.closest('a');
+    if (link) { if (openLink(link.getAttribute('href') || '')) e.preventDefault(); return; }
     const sp = t.closest('.spoiler');
     if (sp) { sp.classList.add('open'); return; }
     const who = t.closest('.av, .name');
@@ -958,15 +1581,38 @@ function wire() {
     // A tap on the free part of the reactions row shows who reacted.
     if (t.closest('.rx')) { showWhoReacted(id); return; }
     const q = t.closest('.quote[data-jump]');
-    if (q) { jumpTo(Number(q.dataset.jump)); return; }
+    if (q) { returnId = id; jumpTo(Number(q.dataset.jump)); return; }
     if (t.closest('.photo')) { openPhoto(id); return; }
     const doc = t.closest('.doc');
     if (doc) { openDoc(doc, id); return; }
     if (!t.closest('.bubble')) return;
+    // With a mouse the left button only selects text; the menu is on the right button. A touch tap opens it.
+    const touch = e.pointerType ? e.pointerType !== 'mouse' : coarse;
+    if (!touch) return;
     // Two or three quick taps select a word or the whole text, so no menu then.
     if (e.detail > 1) { clearTimeout(clickTimer); clickTimer = null; return; }
     clearTimeout(clickTimer);
     clickTimer = setTimeout(() => { clickTimer = null; if (String(window.getSelection()).trim()) return; openMenu(id); }, 260);
+  });
+
+  // Right button: the message menu (a touch screen has no right button, long press selects text there).
+  msgsEl.addEventListener('contextmenu', (e) => {
+    if (coarse) return;
+    const msgEl = e.target.closest('[data-id]');
+    if (!msgEl || !e.target.closest('.bubble')) return;
+    e.preventDefault();
+    if (!selecting) openMenu(Number(msgEl.dataset.id));
+  });
+
+  $('#selbar').addEventListener('click', (e) => {
+    const k = e.target.closest('[data-s]')?.dataset.s;
+    if (!k) return;
+    const ids = [...selected].sort((a, b) => a - b);
+    if (k === 'x') endSelect();
+    else if (k === 'copy') { navigator.clipboard?.writeText(ids.map((i) => F.get(i)?.message || '').filter(Boolean).join('\n\n')).catch(() => {}); endSelect(); }
+    else if (k === 'forward') { forwardToTelegram(ids); endSelect(); }
+    else if (k === 'save') { saveToChannel(ids); endSelect(); }
+    else if (k === 'delete') confirmDelete(ids);
   });
 
   // "Select all" in the phone's selection menu selects only the message that was pressed, not the whole feed.
@@ -1017,16 +1663,38 @@ function wire() {
     if (e.target.closest('.more')) { expandReactions(id); return; }
     const a = e.target.closest('[data-a]');
     if (!a) return;
+    if (a.dataset.a === 'rx') { expandMenuReactions(id); return; }
+    const m = F.get(id);
+    // Only a selection inside this message counts; one made in another message is not what was asked to copy.
+    const sel = window.getSelection();
+    const msgEl = nodes.get(id)?.el;
+    const picked = msgEl && sel.rangeCount && msgEl.contains(sel.anchorNode) && msgEl.contains(sel.focusNode) ? String(sel).trim() : '';
     closeFloating();
-    if (a.dataset.a === 'reply') setReply(id);
-    if (a.dataset.a === 'copy') navigator.clipboard?.writeText(F.get(id)?.message || '').catch(() => {});
+    switch (a.dataset.a) {
+      case 'reply': {
+        // A selected part of the message goes into the reply as a quote (it must be found in the text as it is).
+        const at = picked && m?.message ? m.message.indexOf(picked) : -1;
+        setReply(id, at >= 0 ? { text: picked, offset: at } : null);
+        break;
+      }
+      case 'copy': navigator.clipboard?.writeText(picked || m?.message || '').catch(() => {}); break;
+      case 'copylink': navigator.clipboard?.writeText(tg.messageLink(id)).catch(() => {}); break;
+      case 'forward': forwardToTelegram([id]); break;
+      case 'select': startSelect(id); break;
+      case 'save': saveToChannel([id]); break;
+      case 'edit': setEdit(id); break;
+      case 'delete': confirmDelete([id]); break;
+    }
   });
-  $('#viewer').addEventListener('click', () => { $('#viewer').hidden = true; });
+  $('#viewer').addEventListener('click', closeViewer);
 
   // Counters
   $('#fab-mentions').addEventListener('click', () => {
     const next = F.counters().mentions[0];
-    if (next) { F.markMentionsSeen([next]); jumpTo(next); }
+    if (!next) return;
+    F.markMentionsSeen([next]);
+    // A mention in a hidden reply is not in the feed: it opens in a window.
+    if (F.isHidden(next)) openMessageList([F.get(next)], true, true); else jumpTo(next);
   });
   $('#fab-reactions').addEventListener('click', () => {
     const next = F.counters().reactions[0];
@@ -1039,13 +1707,34 @@ function wire() {
   $('#pinlist').addEventListener('click', (e) => {
     e.stopPropagation();
     const r = e.target.closest('.pr');
-    if (!r) return;
+    if (!r || !r.dataset.id) return;
     closePinlist();
     jumpTo(Number(r.dataset.id));
   });
   // A tap anywhere else closes the list.
   document.addEventListener('click', () => { if (!$('#pinlist').hidden) closePinlist(); });
+  $('#fab-day').addEventListener('click', () => {
+    const first = F.counters().firstDay;
+    if (first) jumpTo(first);
+  });
+  $('#fab-mine').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!$('#pinlist').hidden) { closePinlist(); return; }
+    const since = new Date().setHours(0, 0, 0, 0) / 1000;
+    const mine = F.timelineIds().map((id) => F.get(id)).filter((m) => m.out && m.className === 'Message' && m.date >= since);
+    if (mine.length) openPinlist(mine, '', true);
+  });
+  // The replies to hidden messages are not in the feed, so the list only shows them, in full.
+  $('#fab-hr').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!$('#pinlist').hidden) { closePinlist(); return; }
+    const rows = F.counters().hrIds.map((id) => F.get(id));
+    if (rows.length) openPinlist(rows, '', true, true);
+  });
+  wireRecent();
   $('#fab-down').addEventListener('click', () => {
+    // After a jump by a quote, first back to the message the quote was in.
+    if (returnId) { const back = returnId; returnId = null; jumpTo(back); return; }
     // From a jump stretch, back to the latest messages.
     if (F.state.view) { F.state.view = null; render({ stick: false }); scrollToBottom(); return; }
     const first = F.counters().unread[0];
@@ -1064,7 +1753,6 @@ function wire() {
     tg.readReactions().catch(() => {});
     updateFabs();
   });
-  $('#fab-hidden').title = T.fabHidden;
   $('#fab-reactions').title = T.fabReactions;
   $('#fab-mentions').title = T.fabMentions;
   $('#fab-down').title = T.fabNew;
@@ -1087,12 +1775,15 @@ function wire() {
   });
   $('#send').addEventListener('click', send);
   $('#reply-x').addEventListener('click', () => setReply(null));
+  $('#edit-x').addEventListener('click', () => { setEdit(null); input.innerHTML = ''; });
   $('#photo-x').addEventListener('click', () => setPhotoAttachment(null));
   $('#attach').addEventListener('click', () => $('#file').click());
   $('#file').addEventListener('change', async (e) => {
     const f = e.target.files[0];
     e.target.value = '';
-    if (f) setPhotoAttachment(await preparePhoto(f));
+    if (!f) return;
+    if (editId) { toast(T.photoWhileEditing); return; }
+    setPhotoAttachment(await preparePhoto(f));
   });
 
   let panelReady = false;
@@ -1103,7 +1794,7 @@ function wire() {
       createEmojiPanel(panel, {
         custom: tg.isPremium(),
         onPick: (p) => {
-          if (p.e) insertAtCaret(document.createTextNode(p.e));
+          if (p.e) insertAtCaret(document.createTextNode(emojiVis(p.e)));
           else {
             const span = document.createElement('span');
             span.className = 'ce';
@@ -1127,6 +1818,7 @@ function wire() {
   $('#search-input').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 400); });
   $('#search-input').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSearch(); });
   $('#search-from').addEventListener('click', pickSearchAuthor);
+  $('#search-res').addEventListener('scroll', () => { fillSearch(searchSeq); });
   $('#search-res').addEventListener('click', (e) => {
     if (e.target.closest('#from-x')) { searchFrom = null; runSearch(); return; }
     const r = e.target.closest('.sr');
@@ -1136,10 +1828,21 @@ function wire() {
     jumpTo(id);
   });
 
-  $('#gear').addEventListener('click', () => openSettings(async () => {
-    await ensureParents();
-    render();
-  }));
+  // On a wide window the screen is a centered column; the wheel over the empty sides scrolls the visible screen too.
+  document.addEventListener('wheel', (e) => {
+    if (e.target.closest('.screen, #sheet, #menu, #overlay, #viewer')) return;
+    const box = document.querySelector('.screen:not([hidden]) :is(#list, .set)');
+    if (box) box.scrollTop += e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+  }, { passive: true });
+  $('#gear').addEventListener('click', () => {
+    openSettings(async () => {
+      await ensureParents();
+      render();
+    });
+    recentPeriod = 'today';
+    $('#recent-period').value = 'today';
+    showRecent();
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') { sync(); scheduleRead(); shared.pull(); } else shared.flushNow();
@@ -1147,12 +1850,13 @@ function wire() {
   window.addEventListener('online', () => { updateStatus(); sync(); });
   window.addEventListener('offline', updateStatus);
   setInterval(updateStatus, 1000);
-  setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 30000);
+  setInterval(() => { if (document.visibilityState === 'visible') poll(); }, 30000);
 }
 
 // REQUEST BUDGET EXCEPTION: opening the chat needs read state, available reactions, history down to
 // the first unread message, reply parents and unread reactions; each is a single batched request.
-export async function startChat(found) {
+export async function startChat(found, readState = null) {
+  setColorSource(tg.colorOf);
   $('#chat').hidden = false;
   $('#chat-title').textContent = title();
   tg.chatAvatar().then((url) => {
@@ -1163,13 +1867,19 @@ export async function startChat(found) {
   updateStatus();
   if (!found) return;
   wire();
-  try { avail = await tg.getAvailableReactions(); } catch {}
-  svcStrings = await tg.serviceStrings();
+  // The requests that do not depend on each other go out together.
+  const [av, svc, rs, first] = await Promise.all([
+    tg.getAvailableReactions().catch(() => null),
+    tg.serviceStrings(),
+    readState || tg.getReadState(),
+    tg.getHistory({ limit: 50 }),
+  ]);
+  if (av) avail = av;
+  svcStrings = svc;
   loadPinned();
-  const rs = await tg.getReadState();
+  tg.loadPeerColors().then(() => render({ stick: false })).catch(() => {});
   F.state.readMax = rs.readInboxMaxId;
   outReadMax = rs.readOutboxMaxId;
-  const first = await tg.getHistory({ limit: 50 });
   if (first.length < 50) F.state.reachedStart = true;
   F.add(first);
   let pages = 0;
@@ -1178,6 +1888,7 @@ export async function startChat(found) {
   await loadUnreadReactions();
   const firstUnread = F.visibleIds().find((id) => id > F.state.readMax && !F.get(id).out);
   dividerId = firstUnread || null;
+  feedReady = true;
   render();
   const el = msgsEl.querySelector('.divider');
   if (el) el.scrollIntoView({ block: 'start' });
@@ -1185,5 +1896,19 @@ export async function startChat(found) {
   updateFabs();
   tg.onUpdate(handleUpdate);
   tg.getRanks().then((r) => { ranks = r; render(); }).catch(() => {});
-  shared.pull(async () => { await ensureParents(); render(); });
+  threads.init({ nameOf: whoName, senderFor, onChange: () => render({ stick: false }) });
+  // The fox of «my messages» is the user's own Telegram picture (the fox stays when there is none).
+  tg.avatar(tg.myId()).then((url) => {
+    if (!url) return;
+    for (const sp of document.querySelectorAll('#fab-mine > span, #td-mine > span')) {
+      sp.textContent = '';
+      sp.classList.add('me-av');
+      sp.style.backgroundImage = `url("${url}")`;
+    }
+  });
+  shared.pull(async () => { await ensureParents(); render(); threads.check(); }).then(async () => {
+    applySinceLink();
+    threads.check();
+    catchUpAfterStart();
+  });
 }
