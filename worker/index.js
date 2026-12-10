@@ -1,5 +1,5 @@
 // Gate for Air purifier: the built app (with the API ID/hash inside) is served only to the owner and the people on the owner's access list.
-// Login is like GigBuddy: send /web to the bot, open the 5-minute link, the device is remembered for 90 days.
+// Login: send /web to the bot, open the 5-minute link, the device is remembered for 90 days.
 // The link code and the session cookie are signed with SIGN_SECRET; the access list lives in KV (key "access").
 
 const LINK_TTL = 5 * 60; // seconds
