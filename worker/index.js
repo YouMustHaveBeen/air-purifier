@@ -572,7 +572,7 @@ export default {
     // The Statistics data and its sending are the owner's only.
     const owner = signedIn && isOwnerId(env, who);
     if (path === '/api/me') return signedIn ? new Response(JSON.stringify({ owner }), { headers: JSON_HEADERS }) : new Response('', { status: 401 });
-   // The author picker of the app's search: all-time messages per author (channels left out), their names and usernames, and the people in the chat now.
+    // The author picker of the app's search: all-time messages per author (channels left out), their names and usernames, and the people in the chat now.
     if (path === '/api/author-counts') {
       if (!signedIn) return new Response('', { status: 401 });
       const d = (await loadStats(env)) || { members: {}, days: {} };
