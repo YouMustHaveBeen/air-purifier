@@ -86,3 +86,20 @@ test('Recent top authors do not count the linked channel posts (forwarded in), b
   F.add([41, 42, 43, 44, 45, 46].map((id) => ({ className: 'Message', id, date: 1800000000 + id, message: 'x', out: false, fromId: { className: 'PeerChannel', channelId: 55n }, replyTo: null })));
   assert.equal(F.periodStats(1800000000, 1800001000, '55').tops.some(([a]) => a === '55'), true);
 });
+
+test('a message sent as the group (no author number) is the chat itself for the hidden and «show replies» lists', () => {
+  mem.set('bc_peer', JSON.stringify({ t: 'channel', id: '900', h: '1' }));
+  F.setHideChains(false);
+  F.setHideReplies(true);
+  F.setHiddenUsers(['7']);
+  F.setShowUsers([]);
+  const asGroup = (id, reply) => ({ className: 'Message', id, date: 1800000000 + id, message: 'x', out: false, fromId: null, replyTo: { className: 'MessageReplyHeader', replyToMsgId: reply } });
+  F.add([msg(61, 7), asGroup(62, 61)]);
+  assert.equal(F.isHidden(62), true);
+  F.setShowUsers(['900']);
+  assert.equal(F.isHidden(62), false);
+  F.setShowUsers([]);
+  F.setHiddenUsers(['900']);
+  F.add([msg(63, 6), asGroup(64, 63)]);
+  assert.equal(F.isHidden(64), true);
+});

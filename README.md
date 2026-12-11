@@ -23,7 +23,8 @@
    3. после перехода по ссылке браузер запоминается на 90 дней (подписанная cookie).
 
    Владелец — аккаунт с id из секрета `OWNER_ID`. Остальным бот дает ссылку, только если владелец их добавил.
-6. Определение веток: ответы на сообщения спрятанных людей без реплая находит Gemini. Ключ хранится только
+6. Gemini находит ответы на сообщения спрятанных людей без реплая (определение веток), а на странице `/admin`
+   еще грустные посты и рекомендации (книги, фильмы и сериалы, музыка) для статистики. Ключ хранится только
    в секретах Worker (`GEMINI_KEY`), приложение спрашивает через Worker.
 7. Статистика чата (страница `/stats`) хранится в KV-хранилище Cloudflare `STATS`, там же список доступа.
 8. Структура:
@@ -33,19 +34,20 @@
    4. `src/threads.js` — определение веток;
    5. `src/login.js` — вход в Telegram;
    6. `src/settings.js`, `src/shared.js` — настройки и общий для устройств файл в канале;
-   7. `src/stats.js`, `src/reactions.js`, `src/admin.js`, `admin.html` — подсчет статистики на странице владельца `/admin`;
+   7. `src/stats.js`, `src/reactions.js`, `src/recs.js`, `src/admin.js`, `admin.html` — подсчет статистики на странице владельца `/admin`;
    8. `src/texts.js` — все тексты интерфейса;
-   9. `src/config.js` — настройки из `.env`;
-   10. `worker/index.js` — пропускной пункт, бот и запросы к Gemini;
-   11. `worker/stats-page.js` — страница `/stats`;
-   12. `wrangler.jsonc` — настройки Cloudflare Worker.
+   9. `src/zoom.js` — увеличение фото; `src/translit.js` — поиск имен в обоих алфавитах;
+   10. `src/config.js` — настройки из `.env`;
+   11. `worker/index.js` — пропускной пункт, бот и запросы к Gemini;
+   12. `worker/stats-page.js` — страница `/stats`;
+   13. `wrangler.jsonc` — настройки Cloudflare Worker.
 
 ## Что понадобится
 
 1. [Node.js](https://nodejs.org) 22 или новее.
 2. Бесплатный аккаунт [Cloudflare](https://dash.cloudflare.com).
 3. Аккаунт Telegram.
-4. Ключ Gemini API из [Google AI Studio](https://aistudio.google.com/apikey) (для определения веток; без него все остальное работает).
+4. Ключ Gemini API из [Google AI Studio](https://aistudio.google.com/apikey) (для определения веток, грустных постов и рекомендаций; без него все остальное работает).
 
 ## Настройка
 

@@ -5,11 +5,13 @@ import { CHAT_TITLE, MAX_MY_REACTIONS } from './config.js';
 import * as tg from './telegram.js';
 import * as F from './filter.js';
 import * as CE from './customEmoji.js';
-import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, nameColor, reactionIcon, rowContent, setColorSource, snippet } from './render.js';
+import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, initial, nameColor, reactionIcon, rowContent, setColorSource, snippet } from './render.js';
 import { createEmojiPanel, vis as emojiVis } from './emojiPanel.js';
 import { openSettings } from './settings.js';
 import * as shared from './shared.js';
 import * as threads from './threads.js';
+import { wireZoom } from './zoom.js';
+import { nameMatches } from './translit.js';
 
 // The window shows the chat title as Telegram has it; before the chat is found, the configured one.
 const title = () => tg.chatTitle() || CHAT_TITLE;
@@ -69,6 +71,13 @@ function longPress(el, selector, onLong) {
 }
 
 // ---------- loading ----------
+
+// The main feed's next older page, also while a jump stretch is shown (the counters need the main history, not the stretch's).
+async function loadMainOlderRaw() {
+  const batch = await tg.getHistory({ offsetId: Number.isFinite(F.state.minLoaded) ? F.state.minLoaded : 0, limit: 100 });
+  if (batch.length < 100) F.state.reachedStart = true;
+  F.add(batch);
+}
 
 async function loadOlderRaw() {
   const v = F.state.view;
@@ -136,10 +145,13 @@ async function loadOlder() {
   loadingOlder = true;
   renderTopNote();
   try {
-    const prevHeight = list.scrollHeight;
-    const prevTop = list.scrollTop;
+    const shown = F.state.view;
     await loadOlderRaw();
     await ensureParents();
+    // The place is taken right before drawing (the feed may have been scrolled or a jump made while loading); a different stretch now is left alone.
+    if (F.state.view !== shown) return;
+    const prevHeight = list.scrollHeight;
+    const prevTop = list.scrollTop;
     render();
     list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
   } catch {} finally {
@@ -162,8 +174,6 @@ async function catchUpStats() {
     const since = F.statsSince();
     const upTo = F.statsUpTo();
     const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
-    const prevHeight = list.scrollHeight;
-    const prevTop = list.scrollTop;
     let pages = 0;
     let loaded = false;
     const maxPages = store.get('statsBackfill') ? 40 : 10;
@@ -172,13 +182,17 @@ async function catchUpStats() {
       // The counters at the bottom count what is loaded, so loading also goes back to today's midnight.
       const covered = F.state.minLoaded <= upTo || (oldest && oldest.date < since);
       if (covered && (!oldest || oldest.date < midnight)) break;
-      await loadOlderRaw();
+      await loadMainOlderRaw();
       loaded = true;
     }
     if (loaded) {
       await ensureParents();
+      // The place is taken right before drawing, so a scroll or a jump made during the load stays; a jump stretch on screen does not move at all.
+      const view = !!F.state.view;
+      const prevHeight = list.scrollHeight;
+      const prevTop = list.scrollTop;
       render();
-      list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+      if (!view) list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
       threads.check();
     }
     updateFabs();
@@ -204,6 +218,18 @@ function applySinceLink() {
   const sec = new Date(m[1]).getTime() / 1000;
   history.replaceState(null, '', location.pathname + location.search);
   if (sec > 0 && sec < Date.now() / 1000) F.setStatsSince(sec);
+}
+
+// A post opened from the Statistics page: the link /#m=<id> opens the app at that message, and while this tab is open
+// the page sends the next ones over the channel «air-purifier-jump» (the same browser), so the app jumps without loading again.
+function wireMessageLinks() {
+  const m = /^#m=(\d+)$/.exec(location.hash);
+  if (m) {
+    history.replaceState(null, '', location.pathname + location.search);
+    jumpTo(Number(m[1]));
+  }
+  if (!('BroadcastChannel' in window)) return;
+  new BroadcastChannel('air-purifier-jump').onmessage = (e) => { const id = Number(e.data?.m); if (id > 0) jumpTo(id); };
 }
 
 async function loadUnreadReactions() {
@@ -294,10 +320,15 @@ function sigOf(m, ctx) {
   return JSON.stringify([m.editDate, m.message, ctx.reactions, ctx.parent ? ctx.parent.id : 0, ctx.parentMissing, ctx.parentHidden, ctx.quoteText, ctx.read, ctx.rank, ctx.status, tg.colorOf(ctx.senderId), ctx.nameOf(ctx.senderId), ctx.parent ? ctx.nameOf(senderFor(ctx.parent)) : '']);
 }
 
-function nodeFor(m) {
+const albumKind = (m) => { const k = mediaKind(m); return k === 'photo' || (k === 'video' && !attrOf(m, 'DocumentAttributeVideo')?.roundMessage); };
+const attrOf = (m, name) => m.media?.document?.attributes?.find((a) => a.className === name);
+const albumLead = new Map(); // id of a message drawn inside an album -> id of the message that draws the album
+
+function nodeFor(m, album = null) {
   const ctx = ctxFor(m);
+  if (album) ctx.album = album;
   const masked = m.className === 'Message' && F.isMasked(m.id) && !revealed.has(m.id);
-  const sig = sigOf(m, ctx) + (masked ? 'M' : '');
+  const sig = sigOf(m, ctx) + (masked ? 'M' : '') + (album ? 'A' + album.map((x) => x.id).join(',') : '');
   const cached = nodes.get(m.id);
   if (cached && cached.sig === sig) return cached.el;
   if (m.media?.document && mediaKind(m) === 'sticker') CE.addDocs([m.media.document]);
@@ -305,14 +336,16 @@ function nodeFor(m) {
   el.querySelectorAll('.av, .rav').forEach((av) => {
     avatarOf(av.dataset.uid, m.id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
   });
-  const photo = el.querySelector('.photo');
-  if (photo) {
-    if (mediaUrls.has(m.id)) setPhoto(photo, mediaUrls.get(m.id));
+  for (const photo of el.querySelectorAll('.photo')) {
+    const pid = Number(photo.dataset.mid || m.id);
+    if (mediaUrls.has(pid)) setPhoto(photo, mediaUrls.get(pid));
     else mediaObserver.observe(photo);
   }
+  // An album is read up to its last message once it is seen.
+  if (album) el.dataset.last = String(Math.max(...album.map((x) => x.id)));
   readObserver.observe(el);
-  if (cached) { readObserver.unobserve(cached.el); freeDoc(m.id); }
-  nodes.set(m.id, { el, sig });
+  if (cached) { readObserver.unobserve(cached.el); for (const x of cached.album || [m.id]) freeDoc(x); }
+  nodes.set(m.id, { el, sig, album: album ? album.map((x) => x.id) : null });
   return el;
 }
 
@@ -371,23 +404,41 @@ function render({ stick = true } = {}) {
   const children = [topNote()];
   let lastDay = null;
   const ids = F.shownIds();
-  for (const id of ids) {
+  albumLead.clear();
+  const visible = new Set();
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
     const m = F.get(id);
+    // An album: the photos and videos sent together (one groupedId, one after another) are one bubble, drawn by the message
+    // with the caption (or the first one); the others have no node of their own and point to it (albumLead).
+    let album = null;
+    if (m.groupedId && albumKind(m)) {
+      album = [m];
+      while (i + 1 < ids.length) {
+        const n = F.get(ids[i + 1]);
+        if (!n.groupedId || String(n.groupedId) !== String(m.groupedId) || !albumKind(n)) break;
+        album.push(n);
+        i++;
+      }
+      if (album.length < 2) album = null;
+    }
+    const lead = album ? album.find((x) => x.message) || album[0] : m;
+    if (album) for (const x of album) albumLead.set(x.id, lead.id);
     const dk = dayKey(m.date);
     if (dk !== lastDay) {
       lastDay = dk;
       children.push(pillFor(dk, m.date));
     }
-    if (id === dividerId) children.push(dividerEl());
-    children.push(nodeFor(m));
+    if (album ? album.some((x) => x.id === dividerId) : id === dividerId) children.push(dividerEl());
+    children.push(nodeFor(lead, album));
+    visible.add(lead.id);
   }
   // Forget nodes of messages that are gone or hidden now.
-  const visible = new Set(ids);
   for (const [id, n] of nodes) {
     if (visible.has(id)) continue;
     readObserver.unobserve(n.el);
     nodes.delete(id);
-    freeDoc(id);
+    for (const x of n.album || [id]) freeDoc(x);
   }
   const used = new Set(children);
   for (const [dk, pill] of pills) if (!used.has(pill)) pills.delete(dk);
@@ -414,27 +465,33 @@ const mediaObserver = new IntersectionObserver((entries) => {
     if (!e.isIntersecting) continue;
     const box = e.target;
     mediaObserver.unobserve(box);
-    const id = Number(box.closest('[data-id]').dataset.id);
+    const id = Number(box.dataset.mid || box.closest('[data-id]').dataset.id);
     const m = F.get(id);
     if (!m) continue;
     tg.downloadPhoto(m, feedPhotoSize(m.media.photo)?.type).then((buf) => {
       const url = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
       mediaUrls.set(id, url);
-      const live = nodes.get(id)?.el.querySelector('.photo');
+      const live = box.isConnected ? box : msgsEl.querySelector(`.photo[data-mid="${id}"]`) || nodes.get(id)?.el.querySelector('.photo');
       if (live) setPhoto(live, url);
     }).catch(() => {});
   }
 }, { root: list, rootMargin: '400px' });
 
-async function openPhoto(id) {
+let resetZoom = () => {};
+// The photos of the album the viewer shows (ids), to go to the next and previous one (arrows, swipe); empty for a single photo.
+let viewerAlbum = [];
+async function openPhoto(id, album = []) {
+  viewerAlbum = album;
   const m = F.get(id);
+  viewerId = id;
   const v = $('#viewer');
+  resetZoom();
   v.innerHTML = '';
   if (mediaUrls.has(id)) { const i = new Image(); i.src = mediaUrls.get(id); v.appendChild(i); }
   v.hidden = false;
   try {
     const buf = await tg.downloadFull(m);
-    if (v.hidden) return;
+    if (v.hidden || viewerId !== id) return;
     v.innerHTML = '';
     const img = new Image();
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
@@ -446,8 +503,16 @@ async function openPhoto(id) {
 
 // The full photo is released when the viewer closes: a phone keeps only a few of them in memory.
 let viewerUrl = null;
+let viewerId = 0;
+function stepViewer(step) {
+  const i = viewerAlbum.indexOf(viewerId);
+  if (i < 0 || $('#viewer').hidden) return;
+  const next = viewerAlbum[i + step];
+  if (next) openPhoto(next, viewerAlbum);
+}
 function closeViewer() {
   const v = $('#viewer');
+  resetZoom();
   v.hidden = true;
   v.innerHTML = '';
   if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
@@ -512,7 +577,7 @@ let readTimer = null;
 
 const readObserver = new IntersectionObserver((entries) => {
   for (const e of entries) {
-    const id = Number(e.target.dataset.id);
+    const id = Number(e.target.dataset.last || e.target.dataset.id);
     if (e.isIntersecting) visibleNow.add(id); else visibleNow.delete(id);
   }
   scheduleRead();
@@ -523,9 +588,25 @@ function scheduleRead() {
   readTimer = setTimeout(applyRead, 600);
 }
 
+// The page was hidden with the feed at its bottom: messages that came meanwhile are not to be marked read at once.
+let hiddenAtBottom = false;
+let hiddenTop = 0; // the newest loaded message when the page was hidden
+let returning = false; // the catch-up after coming back runs; reading waits for it
+
+// After coming back: if messages of others came while the page was hidden, the divider goes before the first unread one and the feed opens on it.
+function showReturnUnread() {
+  if (F.state.view || F.maxId() <= hiddenTop) return;
+  const first = F.visibleIds().find((id) => id > F.state.readMax && !F.get(id).out);
+  if (!first || !F.visibleIds().some((id) => id > hiddenTop && id > F.state.readMax && !F.get(id).out)) return;
+  dividerId = first;
+  render({ stick: false });
+  msgsEl.querySelector('.divider')?.scrollIntoView({ block: 'start' });
+  updateFabs();
+}
+
 // Marks as read what has been on screen; at the very bottom everything, hidden messages included.
 function applyRead() {
-  if (!feedReady || document.visibilityState !== 'visible' || $('#chat').hidden) return;
+  if (!feedReady || returning || document.visibilityState !== 'visible' || $('#chat').hidden) return;
   const c = F.counters();
   const seenM = c.mentions.filter((id) => visibleNow.has(id));
   if (seenM.length) F.markMentionsSeen(seenM);
@@ -536,6 +617,12 @@ function applyRead() {
   if (target > F.state.readMax) {
     F.state.readMax = target;
     tg.readHistory(target).catch(() => {});
+  }
+  // The unread divider goes once everything under it is read and the feed is at the bottom, when it has left the screen
+  // (while it is still in sight it stays, so a few unread messages that fit on one screen keep it; with it above the screen nothing visible moves).
+  if (dividerId && !F.state.view && atBottom() && F.state.readMax >= F.maxId()) {
+    const d = msgsEl.querySelector('.divider');
+    if (!d || d.getBoundingClientRect().bottom <= list.getBoundingClientRect().top) { dividerId = null; render(); }
   }
   // Once every reaction is looked at (or hidden), clear them on the server too.
   if (!F.counters().reactions.length && F.hasServerUnreadReactions()) {
@@ -597,12 +684,33 @@ function updateHeaderDate() {
 // ---------- pinned messages ----------
 
 let pinned = []; // newest first
+// Telegram gives 100 pinned messages per request: the first page loads with the chat, the next ones when the open list is scrolled to its end.
+let pinnedTotal = 0;
+let pinnedNext = 0; // offset id of the next page, 0 when there is none
+let pinnedLoading = false;
 
 async function loadPinned() {
   try {
-    pinned = await tg.getPinned();
+    const r = await tg.getPinned();
+    pinned = r.list;
+    pinnedTotal = r.total;
+    pinnedNext = r.full ? r.lastId : 0;
   } catch { return; }
   renderPinbar();
+}
+
+async function loadMorePinned() {
+  if (!pinnedNext || pinnedLoading) return;
+  pinnedLoading = true;
+  try {
+    const r = await tg.getPinned(pinnedNext);
+    const have = new Set(pinned.map((m) => m.id));
+    pinned = pinned.concat(r.list.filter((m) => !have.has(m.id)));
+    pinnedNext = r.full && r.lastId && r.lastId < pinnedNext ? r.lastId : 0;
+  } catch { pinnedNext = 0; }
+  pinnedLoading = false;
+  const box = $('#pinlist');
+  if (!box.hidden && box.dataset.pinned) { const top = box.scrollTop; openPinlist(); box.scrollTop = top; }
 }
 
 // The bar shows the latest pinned message; a tap opens the list of all of them.
@@ -611,7 +719,8 @@ function renderPinbar() {
   if (!pinned.length) { bar.hidden = true; closePinlist(); return; }
   bar.querySelector('b').textContent = svcStrings.PinnedMessage || '';
   bar.querySelector('.pin-t span').textContent = snippet(pinned[0]);
-  bar.querySelector('.pin-n').textContent = pinned.length > 1 ? String(pinned.length) : '';
+  const count = Math.max(pinnedTotal, pinned.length);
+  bar.querySelector('.pin-n').textContent = count > 1 ? String(count) : '';
   bar.hidden = false;
   if (!$('#pinlist').hidden) openPinlist();
 }
@@ -632,6 +741,15 @@ function openPinlist(msgs = pinned, title = svcStrings.PinnedMessages || '', wit
       .then((url) => { if (url) av.style.backgroundImage = `url("${url}")`; });
   });
   box.hidden = false;
+  // The list of the pinned ones loads the next page when it is scrolled near its end.
+  if (msgs === pinned) {
+    box.dataset.pinned = '1';
+    box.onscroll = () => { if (box.scrollTop + box.clientHeight > box.scrollHeight - 300) loadMorePinned(); };
+    if (box.scrollHeight <= box.clientHeight) loadMorePinned();
+  } else {
+    delete box.dataset.pinned;
+    box.onscroll = null;
+  }
 }
 
 // A window with a list of messages (from the settings or from the three leaders of Recent); a row leads to the message in the chat.
@@ -786,6 +904,21 @@ function closePinlist() {
   $('#pinlist').hidden = true;
 }
 
+// For 3 seconds after a jump the message is kept at the top while what is above it loads (older messages, link previews, stickers):
+// every change of the feed's size puts it back. Scrolling by hand (wheel, touch, keys, mouse) ends the hold at once.
+let hold = null;
+const feedSize = new ResizeObserver(() => {
+  if (!hold) return;
+  if (Date.now() > hold.until) { hold = null; return; }
+  nodes.get(hold.id)?.el?.scrollIntoView({ block: 'start' });
+});
+function holdAt(id) {
+  hold = { id, until: Date.now() + 3000 };
+  feedSize.observe(msgsEl);
+}
+const letGo = () => { hold = null; };
+for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown']) addEventListener(ev, letGo, { passive: true, capture: true });
+
 async function jumpTo(id) {
   const v = F.state.view;
   const loaded = id >= F.state.minLoaded || (v && id >= v.min && id <= v.max);
@@ -794,9 +927,15 @@ async function jumpTo(id) {
   }
   await ensureParents();
   render();
+  // A message inside an album is shown by the album's bubble.
+  id = albumLead.get(id) || id;
   const el = nodes.get(id)?.el;
   if (!el) return;
-  el.scrollIntoView({ block: 'center' });
+  // The message goes first at the top of the feed (as far as the loaded messages below it let it).
+  el.scrollIntoView({ block: 'start' });
+  // A jump made while the page is hidden (from the Statistics page) is where the feed should be on return, not the unread divider.
+  hiddenAtBottom = false;
+  holdAt(id);
   el.classList.remove('flash');
   void el.offsetWidth;
   el.classList.add('flash');
@@ -841,13 +980,36 @@ async function pickSearchAuthor() {
   sheet.hidden = false;
   const list = sheet.querySelector('#from-list');
   let seq = 0;
+  // All-time messages per author from the Statistics data (one request when the list opens): the list goes by them, most first.
+  const counts = fetch('/api/author-counts').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const load = async () => {
     const my = ++seq;
     try {
       const query = sheet.querySelector('#from-q').value.trim();
-      const members = (await tg.searchMembers(query)).filter((u) => !F.isHiddenUser(u.id));
-      // The group itself comes first: that is how an anonymous admin's messages are signed.
-      if (title().toLowerCase().includes(query.toLowerCase())) members.unshift({ id: tg.chatId(), name: title(), username: '' });
+      const C = await counts;
+      const n = (id) => C?.counts?.[id] || 0;
+      let members;
+      // The people in the chat now who have written (the group itself among them: an anonymous admin's messages are signed so), most messages first.
+      const now = Array.isArray(C?.inChat) ? new Set(C.inChat.map(String)) : null;
+      // all: also the people who have left (a typed name finds anyone who ever wrote).
+      const writers = (all = false) => Object.keys(C.counts).filter((id) => !F.isHiddenUser(id) && (all || id === tg.chatId() || !now || now.has(id)))
+        .sort((a, b) => n(b) - n(a))
+        .map((id) => ({ id, name: id === tg.chatId() ? title() : tg.nameOf(id) || C.names?.[id] || id, username: C.usernames?.[id] || '' }));
+      if (!query && C?.counts) {
+        // No name typed: the first 100 of them.
+        members = writers().slice(0, 100);
+      } else {
+        members = (await tg.searchMembers(query.replace(/^@/, ''))).filter((u) => !F.isHiddenUser(u.id));
+        // The group itself: that is how an anonymous admin's messages are signed.
+        if (nameMatches(title(), query)) members.unshift({ id: tg.chatId(), name: title(), username: '' });
+        // Telegram finds names only as typed and only people in the chat now: the writers whose name matches, also in the other alphabet (лиза → Liza),
+        // and also the ones who have left, are added from the counts.
+        if (C?.counts) {
+          const have = new Set(members.map((u) => String(u.id)));
+          for (const u of writers(true)) if (!have.has(u.id) && (nameMatches(u.name, query) || nameMatches(u.username, query))) members.push(u);
+          members.sort((a, b) => n(b.id) - n(a.id));
+        }
+      }
       if (my !== seq) return;
       list.innerHTML = members.map((u) => `<button class="row from-row" data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span class="rav-big" data-uid="${esc(u.id)}" style="background-color:${nameColor(u.id)}">${esc(([...u.name.trim()][0] || '?').toUpperCase())}</span><span><b>${esc(u.name)}</b>${u.username ? `<small data-tg="${esc(u.username)}">@${esc(u.username)}</small>` : ''}</span></button>`).join('');
       list.querySelectorAll('.rav-big').forEach((av) => avatarOf(av.dataset.uid).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } }));
@@ -864,7 +1026,11 @@ async function pickSearchAuthor() {
     sheet.onclick = null;
     searchFrom = { id: r.dataset.uid, name: r.dataset.name };
     closeFloating();
-    runSearch();
+    // Someone not known in this session (who has left): one of their posts from the Statistics data (its cookie) brings their access hash.
+    const uid = r.dataset.uid;
+    const known = tg.isKnown(uid);
+    (known ? Promise.resolve() : fetch('/api/stats-posts?a=' + encodeURIComponent(uid)).then((x) => (x.ok ? x.json() : null)).catch(() => null)
+      .then((d) => tg.knowAuthor(uid, r.querySelector('[data-tg]')?.dataset.tg, d?.posts?.[0]?.[0]))).finally(runSearch);
   };
   load();
   sheet.querySelector('#from-q').focus();
@@ -1091,8 +1257,8 @@ function openMenu(id) {
       menu._rows = rows;
       const box = menu.querySelector('.rx-avs');
       if (!box || menu.dataset.id !== String(id)) return;
-      box.innerHTML = [...new Set(rows.map((r) => r.id))].slice(0, 3).map((u) => `<span class="rav" data-uid="${esc(u)}" style="background-color:${nameColor(u)}"></span>`).join('');
-      box.querySelectorAll('.rav').forEach((a) => avatarOf(a.dataset.uid, id).then((url) => { if (url) a.style.backgroundImage = `url("${url}")`; }));
+      box.innerHTML = [...new Set(rows.map((r) => r.id))].slice(0, 3).map((u) => `<span class="rav" data-uid="${esc(u)}" style="background-color:${nameColor(u)}">${esc(initial(whoName(u)))}</span>`).join('');
+      box.querySelectorAll('.rav').forEach((a) => avatarOf(a.dataset.uid, id).then((url) => { if (url) { a.textContent = ''; a.style.backgroundImage = `url("${url}")`; } }));
     }).catch(() => {});
   }
   CE.hydrate(menu);
@@ -1514,6 +1680,7 @@ async function sync() {
       nodes.clear();
       for (const id of [...docUrls.keys()]) freeDoc(id);
     }
+    const restarted = !Number.isFinite(F.state.minLoaded);
     F.add(all);
     const rs = await tg.getReadState();
     F.state.readMax = Math.max(F.state.readMax, rs.readInboxMaxId);
@@ -1521,6 +1688,8 @@ async function sync() {
     await loadUnreadReactions();
     await ensureParents();
     render();
+    // The feed started again from the fresh messages: the counters need today's messages, so the history is loaded back to midnight again, as at start.
+    if (restarted) { catchUpDone = false; catchUpAfterStart(); }
   } catch {} finally {
     syncing = false;
   }
@@ -1582,9 +1751,14 @@ function wire() {
     if (t.closest('.rx')) { showWhoReacted(id); return; }
     const q = t.closest('.quote[data-jump]');
     if (q) { returnId = id; jumpTo(Number(q.dataset.jump)); return; }
-    if (t.closest('.photo')) { openPhoto(id); return; }
+    const ph = t.closest('.photo');
+    if (ph) {
+      const album = [...msgEl.querySelectorAll('.photo[data-mid]')].map((x) => Number(x.dataset.mid));
+      openPhoto(Number(ph.dataset.mid || id), album);
+      return;
+    }
     const doc = t.closest('.doc');
-    if (doc) { openDoc(doc, id); return; }
+    if (doc) { openDoc(doc, Number(doc.dataset.mid || id)); return; }
     if (!t.closest('.bubble')) return;
     // With a mouse the left button only selects text; the menu is on the right button. A touch tap opens it.
     const touch = e.pointerType ? e.pointerType !== 'mouse' : coarse;
@@ -1686,7 +1860,12 @@ function wire() {
       case 'delete': confirmDelete([id]); break;
     }
   });
-  $('#viewer').addEventListener('click', closeViewer);
+  resetZoom = wireZoom($('#viewer'), closeViewer, stepViewer);
+  document.addEventListener('keydown', (e) => {
+    if ($('#viewer').hidden) return;
+    if (e.key === 'ArrowRight') stepViewer(1);
+    else if (e.key === 'ArrowLeft') stepViewer(-1);
+  });
 
   // Counters
   $('#fab-mentions').addEventListener('click', () => {
@@ -1845,7 +2024,19 @@ function wire() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { sync(); scheduleRead(); shared.pull(); } else shared.flushNow();
+    if (document.visibilityState === 'visible') {
+      // Back on screen after the feed was left at the bottom: nothing is marked read until the catch-up is done,
+      // then the unread messages get the divider and the feed opens on it, as at start.
+      if (hiddenAtBottom) {
+        returning = true;
+        sync().finally(() => { returning = false; showReturnUnread(); scheduleRead(); });
+      } else { sync(); scheduleRead(); }
+      shared.pull();
+    } else {
+      hiddenAtBottom = feedReady && !F.state.view && atBottom();
+      hiddenTop = F.maxId();
+      shared.flushNow();
+    }
   });
   window.addEventListener('online', () => { updateStatus(); sync(); });
   window.addEventListener('offline', updateStatus);
@@ -1894,6 +2085,7 @@ export async function startChat(found, readState = null) {
   if (el) el.scrollIntoView({ block: 'start' });
   else scrollToBottom();
   updateFabs();
+  wireMessageLinks();
   tg.onUpdate(handleUpdate);
   tg.getRanks().then((r) => { ranks = r; render(); }).catch(() => {});
   threads.init({ nameOf: whoName, senderFor, onChange: () => render({ stick: false }) });

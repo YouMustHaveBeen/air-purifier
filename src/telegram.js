@@ -168,6 +168,7 @@ function remember(msgs) {
 }
 
 export const nameOf = (id) => names.get(String(id)) || '';
+export const isKnown = (id) => entities.has(String(id));
 
 // Name colors: the one the person chose in the profile, else Telegram's default for their id.
 const BASE_COLORS = ['#cc5049', '#d67722', '#955cdb', '#40a920', '#309eba', '#368ad1', '#c7508b'];
@@ -252,6 +253,13 @@ export async function getHistory({ offsetId = 0, limit = 50 } = {}) {
   return [...r];
 }
 
+// A page of the history as Telegram sends it, without the parsing of getMessages: that one fails on a page that mentions a chat type
+// GramJS does not know (a Community), and the rebuild of the most liked posts on /admin reads the whole history.
+export async function rawHistory({ offsetId = 0, limit = 100 } = {}) {
+  const r = await client.invoke(new Api.messages.GetHistory({ peer, offsetId, offsetDate: 0, addOffset: 0, limit, maxId: 0, minId: 0, hash: bigInt(0) }));
+  return r.messages || [];
+}
+
 export const isSupergroup = () => info?.t === 'channel';
 export const chatId = () => (info ? info.id : '');
 export const isChannelId = (id) => entities.get(String(id))?.className === 'Channel';
@@ -282,11 +290,12 @@ export async function serviceStrings() {
   }
 }
 
-// Pinned messages of the chat, newest first.
-export async function getPinned() {
-  const r = await client.getMessages(peer, { filter: new Api.InputMessagesFilterPinned(), limit: 100 });
+// Pinned messages of the chat, newest first: a page of 100 older than offsetId, and how many there are in all.
+export async function getPinned(offsetId = 0) {
+  const r = await client.getMessages(peer, { filter: new Api.InputMessagesFilterPinned(), limit: 100, offsetId });
   remember(r);
-  return [...r].sort((a, b) => b.id - a.id);
+  const list = [...r].filter(Boolean);
+  return { list: list.filter((m) => m.className === 'Message').sort((a, b) => b.id - a.id), total: r.total ?? list.length, full: list.length === 100, lastId: list.length ? Math.min(...list.map((m) => m.id)) : 0 };
 }
 
 // Messages newer than offsetId, oldest first.
@@ -308,6 +317,16 @@ export async function getRanks() {
     out[id] = { owner: p.className === 'ChannelParticipantCreator', rank: p.rank || '' };
   }
   return out;
+}
+
+// A person picked as the author of a search who is not known in this session yet (someone who has left the chat and whose messages
+// are not loaded): Telegram needs their access hash. It comes with one of their messages (msgId, e.g. from the Statistics data),
+// else from their username. Without either the search goes on by id.
+export async function knowAuthor(id, username, msgId) {
+  if (entities.has(String(id)) || String(id) === info.id) return;
+  try { if (msgId) await getByIds([Number(msgId)]); } catch {}
+  if (entities.has(String(id)) || !username) return;
+  try { rememberEntity(await client.invoke(new Api.contacts.ResolveUsername({ username })).then((r) => r.users?.find((u) => u.id.toString() === String(id)))); } catch {}
 }
 
 // Server-side search in the chat, newest first.
@@ -373,6 +392,26 @@ export async function resolveUserId(username) {
     const r = await client.invoke(new Api.contacts.ResolveUsername({ username }));
     return (r.users || [])[0]?.id.toString() || '';
   } catch { return ''; }
+}
+
+// The plain emoji that custom emoji stand for: { custom emoji id: emoji }, up to 200 per request.
+export async function customEmojiAlts(ids) {
+  const docs = await client.invoke(new Api.messages.GetCustomEmojiDocuments({ documentId: ids.map((d) => bigInt(d)) }));
+  const out = {};
+  for (const d of docs || []) {
+    const a = (d.attributes || []).find((x) => x.className === 'DocumentAttributeCustomEmoji');
+    if (a && d.id) out[d.id.toString()] = a.alt || '';
+  }
+  return out;
+}
+
+// Messages by their ids as Telegram sends them, without the parsing of getMessages (see rawHistory): up to 100 per request.
+export async function rawByIds(ids) {
+  const id = ids.map((n) => new Api.InputMessageID({ id: n }));
+  const r = info.t === 'channel'
+    ? await client.invoke(new Api.channels.GetMessages({ channel: inputChannel(), id }))
+    : await client.invoke(new Api.messages.GetMessages({ id }));
+  return r.messages || [];
 }
 
 export async function getByIds(ids) {
