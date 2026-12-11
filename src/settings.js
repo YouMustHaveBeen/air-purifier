@@ -55,7 +55,7 @@ function wire() {
     $('#chat').hidden = false;
   });
 
-  // One @username per line to ids: a name that cannot be found now keeps the id found before, so a temporary failure does not drop anyone.
+  // One @username per line to ids (or the name of the chat for the messages sent as the group): a name that cannot be found now keeps the id found before, so a temporary failure does not drop anyone.
   // A name found before whose person is known in this run is not looked up again: Telegram limits username lookups strictly.
   async function resolveList(input, key) {
     const lines = [...new Set(input.value.split('\n').map((s) => s.trim().replace(/^@/, '')).filter(Boolean))];
@@ -63,6 +63,12 @@ function wire() {
     const saved = [];
     const rows = [];
     for (const u of lines) {
+      // The name of the chat itself (any case) is the messages sent as the group, that is the admin: it has no username to look up.
+      if (tg.chatId() && tg.chatTitle() && u.toLowerCase() === tg.chatTitle().toLowerCase()) {
+        saved.push({ u, id: tg.chatId() });
+        rows.push(`${esc(u)} — <span class="ok">${esc(T.found + tg.chatTitle())}</span>`);
+        continue;
+      }
       const old = prev.get(u.toLowerCase());
       const known = old?.id && tg.nameOf(old.id);
       if (known) {

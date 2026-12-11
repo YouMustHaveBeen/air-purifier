@@ -60,7 +60,7 @@ export const T = {
   sendError: 'Failed to send. Try again',
   settings: 'Settings',
   badFile: "Couldn't read the file",
-  stats: 'Statistics',
+  admin: 'Admin',
   statsImport: 'Import file',
   back: 'Back',
   threadsTitle: 'Thread detection',

@@ -103,6 +103,12 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .quote .qthumb { width: 34px; height: 34px; border-radius: 4px; object-fit: cover; flex: none; }
 .photo { width: min(260px, 62vw); max-height: 360px; border-radius: 8px; background: #d6dde3; margin: 2px -3px 4px; overflow: hidden; cursor: zoom-in; }
 .photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.album { width: min(320px, 72vw); margin: 2px -3px 4px; display: flex; flex-direction: column; gap: 2px; border-radius: 8px; overflow: hidden; }
+.album .arow { display: flex; gap: 2px; }
+.bubble:has(.album) { width: calc(min(320px, 72vw) + 12px); }
+.album .arow > div { flex: 1; min-width: 0; width: auto; max-height: none; height: 100%; margin: 0; border-radius: 0; aspect-ratio: auto; }
+.album .doc.vid img { width: 100%; height: 100%; object-fit: cover; }
+.album .arow video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .sticker { width: 160px; height: 160px; display: block; margin: 2px 0; }
 .sticker img, .sticker video { width: 100%; height: 100%; object-fit: contain; }
 .doc { display: flex; gap: 10px; align-items: center; margin: 2px 0 4px; cursor: pointer; }
@@ -228,7 +234,8 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 
 /* Photo viewer */
 #viewer { position: fixed; inset: 0; background: rgba(0,0,0,.92); z-index: 30; display: flex; align-items: center; justify-content: center; }
-#viewer img { max-width: 100%; max-height: 100%; object-fit: contain; }
+#viewer { touch-action: none; }
+#viewer img { max-width: 100%; max-height: 100%; object-fit: contain; transform: translate(var(--tx, 0), var(--ty, 0)) scale(var(--s, 1)); user-select: none; -webkit-user-drag: none; }
 
 #toast { position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: 90vw; text-align: center; }
 
@@ -285,7 +292,7 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 
 /* Who reacted, when there are only a few reactions */
 .ravs { display: inline-flex; vertical-align: middle; margin-left: 2px; }
-.rav { width: 20px; height: 20px; border-radius: 50%; background-size: cover; background-position: center; border: 1.5px solid #fff; margin-left: -6px; }
+.rav { width: 20px; height: 20px; border-radius: 50%; background-size: cover; background-position: center; border: 1.5px solid #fff; margin-left: -6px; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-weight: 600; line-height: 1; }
 .rav:first-child { margin-left: 0; }
 
 /* Name with a group title (admin, owner or a custom title) on the right */
@@ -429,7 +436,7 @@ html, body { touch-action: manipulation; -webkit-text-size-adjust: 100%; text-si
 /* Right-button menu: bottom row with reactors, select mode */
 .menu-items .menu-rx { align-items: center; border-top: 1px solid #eceff1; }
 .menu-rx .rx-avs { margin-left: auto; display: flex; }
-.menu-rx .rav { width: 22px; height: 22px; border: 2px solid #fff; margin-left: -8px; border-radius: 50%; background-size: cover; background-position: center; box-sizing: content-box; }
+.menu-rx .rav { font-size: 11px; width: 22px; height: 22px; border: 2px solid #fff; margin-left: -8px; border-radius: 50%; background-size: cover; background-position: center; box-sizing: content-box; }
 .menu-list { max-height: calc(100dvh - 40px); overflow-y: auto; padding: 6px 12px; min-width: 260px; }
 #selbar { flex: none; display: flex; align-items: center; gap: 4px; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e3e3e3; }
 #selbar[hidden] { display: none; }

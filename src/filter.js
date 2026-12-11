@@ -107,6 +107,7 @@ export function remove(ids) {
 }
 
 export function reset() {
+  selfId = '';
   cache.clear();
   missing.clear();
   clearMemo();
@@ -135,6 +136,11 @@ export function senderOf(m) {
   return f ? String(f.userId ?? f.channelId ?? f.chatId ?? '') : '';
 }
 
+// The author for the hidden and «show replies» lists: a message sent as the group has no author number, so it is the chat's own id,
+// the id the lists keep for a line with the chat's name.
+let selfId = '';
+const who = (m) => senderOf(m) || selfId || (selfId = String(store.get('peer')?.id || ''));
+
 // Id of the replied message in this chat, or null. Membership in a forum topic is not a reply,
 // and replies to messages of other chats cannot be part of a chain here.
 export function parentId(m) {
@@ -153,12 +159,12 @@ function hiddenWalk(id, useShow, mm) {
   let result = false;
   if (!hideReplies) {
     // Replies are not hidden: only a hidden person's own message is.
-    result = !!first && hiddenIds.has(senderOf(first));
-  } else if (first && !hideChains && !hiddenIds.has(senderOf(first))) {
+    result = !!first && hiddenIds.has(who(first));
+  } else if (first && !hideChains && !hiddenIds.has(who(first))) {
     // Only a direct reply to a hidden person's message.
     const p = parentId(first);
     const pm = p && cache.get(p);
-    result = !(useShow && showIds.has(senderOf(first))) && !!pm && hiddenIds.has(senderOf(pm));
+    result = !(useShow && showIds.has(who(first))) && !!pm && hiddenIds.has(who(pm));
   } else {
     // Walk up the reply chain iteratively: a long chain must not overflow the stack.
     const chain = [];
@@ -168,8 +174,8 @@ function hiddenWalk(id, useShow, mm) {
       const m = cache.get(cur);
       if (!m) break;
       chain.push(cur);
-      if (hiddenIds.has(senderOf(m))) { result = true; break; }
-      if (useShow && showIds.has(senderOf(m))) break;
+      if (hiddenIds.has(who(m))) { result = true; break; }
+      if (useShow && showIds.has(who(m))) break;
       cur = parentId(m);
       if (chain.length > 5000) break;
     }
@@ -186,7 +192,7 @@ export const isHiddenRaw = (id) => hiddenWalk(id, false, rawMemo);
 // A message the AI found to answer a hidden person: the feed shows a mask instead of its text. A message without text is never masked. Telegram replies to it stay as they are.
 export function isMasked(id) {
   const m = cache.get(id);
-  if (m && showIds.has(senderOf(m))) return false; // the people of the «show replies» list are not masked
+  if (m && showIds.has(who(m))) return false; // the people of the «show replies» list are not masked
   return (isWordMasked(id) || (aiEnabled() && aiVerdicts.get(id) === 1 && !!m?.message)) && !isHidden(id);
 }
 
@@ -209,7 +215,7 @@ export function setMaskWords(list) {
 function isWordMasked(id) {
   if (!wordStems.length) return false;
   const m = cache.get(id);
-  if (!m || m.out || m.className !== 'Message' || !m.message || showIds.has(senderOf(m))) return false;
+  if (!m || m.out || m.className !== 'Message' || !m.message || showIds.has(who(m))) return false;
   let r = wordMemo.get(id);
   if (r === undefined) {
     r = m.message.toLowerCase().split(/[^\p{L}\p{N}]+/u).some((w) => wordStems.some((s) => w.startsWith(s)));
@@ -338,7 +344,7 @@ export function markStatsCovered() {
 export const totals = () => ({ ...stats.n });
 
 const kindOf = (id, m) => {
-  if (isHiddenRaw(id)) return hiddenIds.has(senderOf(m)) ? 'hm' : 'hr';
+  if (isHiddenRaw(id)) return hiddenIds.has(who(m)) ? 'hm' : 'hr';
   if (isWordMasked(id)) return 'mm';
   if (isMasked(id)) return 'mt';
   return null;
@@ -443,12 +449,12 @@ export function periodStats(from, to, chatId = '') {
     day++;
     dayIds.push(id);
     // Posts sent as another channel are not an author of their own and stay out of the top.
-    if (m.out || (!hiddenIds.has(senderOf(m)) && !asChannel(m, chatId))) { const a = authorKey(m); perAuthor.set(a, (perAuthor.get(a) || 0) + 1); }
+    if (m.out || (!hiddenIds.has(who(m)) && !asChannel(m, chatId))) { const a = authorKey(m); perAuthor.set(a, (perAuthor.get(a) || 0) + 1); }
     if (m.out) { mine++; mineIds.push(id); }
     if (!firstDay && !isHidden(id)) firstDay = id;
     if (m.out) continue;
     if (isHiddenRaw(id)) {
-      if (hiddenIds.has(senderOf(m))) hidden++;
+      if (hiddenIds.has(who(m))) hidden++;
       else hrIds.push(id);
       continue;
     }
@@ -494,11 +500,11 @@ export function counters() {
     }
     if (m.out) continue;
     if (isHiddenRaw(id)) {
-      if (recent && !hiddenIds.has(senderOf(m))) { hiddenReplies++; hrIds.push(id); }
+      if (recent && !hiddenIds.has(who(m))) { hiddenReplies++; hrIds.push(id); }
       else if (recent) hidden++;
       // A hidden person's own message is counted nowhere else. A hidden reply still counts for @ (a mention of me in it), but not for ⌄.
       // A visible reply of a person from the «show replies» list (not hidden for the feed) goes on to the normal counting.
-      if (hiddenIds.has(senderOf(m))) continue;
+      if (hiddenIds.has(who(m))) continue;
       if (isHidden(id)) {
         if (id > state.readMax && isMention(m) && !seenMentions.has(id)) mentions.push(id);
         continue;

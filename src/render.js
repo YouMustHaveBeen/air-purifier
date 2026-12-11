@@ -7,6 +7,9 @@ export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&a
 const NAME_COLORS = ['#e17076', '#eda86c', '#a695e7', '#7bc862', '#6ec9cb', '#65aadd', '#ee7aae'];
 let colorSource = () => '';
 export const setColorSource = (f) => { colorSource = f; };
+// The first letter of a name, for an avatar without a photo.
+export const initial = (name) => ([...String(name || '?').trim()][0] || '?').toUpperCase();
+
 export function nameColor(id) {
   const real = colorSource(id);
   if (real) return real;
@@ -285,7 +288,40 @@ function pinnedText(p, actor, s, L) {
 // Reaction chips under a message or a service line: reactor avatars when only a few, else the count.
 function reactionsRow(ctx) {
   if (!ctx.reactions.length) return '';
-  return '<div class="rx">' + ctx.reactions.map((r) => `<button class="chip${r.mine ? ' me' : ''}" data-r="${esc(r.key)}">${reactionIcon(r.key)} ${r.peers ? `<span class="ravs">${r.peers.map((u) => `<span class="rav" data-uid="${esc(u)}" style="background-color:${nameColor(u)}"></span>`).join('')}</span>` : r.count}</button>`).join('') + '</div>';
+  return '<div class="rx">' + ctx.reactions.map((r) => `<button class="chip${r.mine ? ' me' : ''}" data-r="${esc(r.key)}">${reactionIcon(r.key)} ${r.peers ? `<span class="ravs">${r.peers.map((u) => `<span class="rav" data-uid="${esc(u)}" style="background-color:${nameColor(u)}">${esc(initial(ctx.nameOf(u)))}</span>`).join('')}</span>` : r.count}</button>`).join('') + '</div>';
+}
+
+// The rows of an album's tiles, as Telegram lays them out: 2 side by side, 3 as one wide over two, 4 as two rows of two,
+// more in rows of three with the shorter rows first (5: 2+3, 7: 2+2+3, 10: 2+2+3+3).
+export function albumRows(n) {
+  if (n <= 2) return [n];
+  if (n === 3) return [1, 2];
+  if (n === 4) return [2, 2];
+  const rows = [];
+  let left = n;
+  while (left % 3 && left > 4) { rows.push(2); left -= 2; }
+  while (left > 0) { const k = left === 4 ? 2 : 3; rows.push(k); left -= k; }
+  return rows;
+}
+
+// The tiles of an album (photos and videos of messages sent together): each tile is one message, data-mid names it.
+function albumGrid(list) {
+  let h = '<div class="album">';
+  let i = 0;
+  for (const k of albumRows(list.length)) {
+    h += `<div class="arow" style="aspect-ratio:${k === 1 ? '2 / 1' : k + ' / ' + (k === 2 ? 1 : 1.2)}">`;
+    for (const x of list.slice(i, i + k)) {
+      if (mediaKind(x) === 'photo') h += `<div class="photo" data-kind="photo" data-mid="${x.id}"></div>`;
+      else {
+        const v = attr(x.media.document, 'DocumentAttributeVideo');
+        const thumb = videoThumb(x);
+        h += `<div class="doc vid" data-kind="video" data-mid="${x.id}">${thumb ? `<img src="${thumb}" alt="">` : ''}<span class="doc-ic">▶</span>${v?.duration ? `<span class="vlen">${clock(v.duration)}</span>` : ''}<small class="vst"></small></div>`;
+      }
+    }
+    h += '</div>';
+    i += k;
+  }
+  return h + '</div>';
 }
 
 /**
@@ -326,7 +362,9 @@ export function buildMessage(m, ctx) {
     }
   }
   const kind = mediaKind(m);
-  if (kind === 'photo') {
+  if (ctx.album) {
+    h += albumGrid(ctx.album);
+  } else if (kind === 'photo') {
     const size = feedPhotoSize(m.media.photo);
     const ratio = size ? `${size.w} / ${size.h}` : '4 / 3';
     h += `<div class="photo" data-kind="photo" style="aspect-ratio:${ratio}"></div>`;
