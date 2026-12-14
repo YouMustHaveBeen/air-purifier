@@ -15,8 +15,8 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== location.origin) return;
-  // Statistics page and API answers are always live: never cached, never replace the app shell.
-  if (url.pathname.startsWith('/api/') || url.pathname === '/stats' || url.pathname.startsWith('/stats/') || url.pathname === '/stats-login' || url.pathname === '/stats-login.js' || url.pathname === '/admin' || url.pathname === '/admin.html' || url.pathname === '/gate.js') return;
+  // API answers are always live: never cached, never replace the app shell.
+  if (url.pathname.startsWith('/api/') || url.pathname === '/gate.js') return;
   if (req.mode === 'navigate') {
     e.respondWith(fetch(req).then((res) => {
       // Only the app itself is kept for offline use: not the sign-in page or an error, which share the same address.

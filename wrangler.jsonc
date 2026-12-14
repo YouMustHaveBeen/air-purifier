@@ -6,6 +6,6 @@
   "assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": true },
   // Secrets (set with wrangler secret put, never in the repo): BOT_TOKEN, SIGN_SECRET, GEMINI_KEY,
   // OWNER_ID (the only Telegram account the bot gives login links to) and BOT_USERNAME (the bot's name, for the sign-in page).
-  // KV namespace for the Statistics page (counted days of the chat); wrangler creates it on the first deploy.
+  // KV namespace for the access list; wrangler creates it on the first deploy.
   "kv_namespaces": [{ "binding": "STATS" }]
 }

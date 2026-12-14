@@ -12,7 +12,6 @@ export default defineConfig(({ mode }) => {
     base: './',
     // GramJS is written for Node and needs Buffer/process shims in the browser (its crypto goes to Web Crypto, see scripts/patch-telegram.mjs).
     plugins: [nodePolyfills({ globals: { Buffer: false, process: true, global: true } })],
-    // Two pages: the app, and /admin (admin.html), the owner's page that makes the Statistics data.
-    build: { target: 'es2020', chunkSizeWarningLimit: 4000, rollupOptions: { input: { main: 'index.html', admin: 'admin.html' } } },
+    build: { target: 'es2020', chunkSizeWarningLimit: 4000 },
   };
 });

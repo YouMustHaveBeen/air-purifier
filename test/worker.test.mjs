@@ -2,7 +2,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import w from '../worker/index.js';
-import { STATS_JS } from '../worker/stats-page.js';
 
 const O = 'https://bc.example.dev';
 const OWNER = '123456789';
@@ -133,8 +132,6 @@ test('the owner adds a username, the person gets the guide and a link on the fir
   const cookie = login.headers.get('set-cookie').split(';')[0];
   assert.equal(await (await w.fetch(new Request(O + '/', { headers: { cookie } }), env)).text(), 'APP');
   assert.deepEqual(await (await w.fetch(new Request(O + '/api/me', { headers: { cookie } }), env)).json(), { owner: false });
-  // Not the owner: no sending of Statistics.
-  assert.equal((await w.fetch(new Request(O + '/api/stats-push', { method: 'POST', headers: { origin: O, cookie }, body: JSON.stringify({ data: statsFile }) }), env)).status, 401);
   // A second /web: only the link; a changed username still works, because the id is tied.
   const n2 = sent.length;
   await w.fetch(msg(hook, { ...guest, username: 'ann_new' }, '/web'), env);
@@ -313,7 +310,7 @@ test('the old owner cookie still opens the app; tokens of other kinds do not', a
   const old = `__Host-bc_session=session.${exp}.${sign(`session.${exp}`)}`;
   assert.equal(await (await w.fetch(new Request(O + '/', { headers: { cookie: old } }), env)).text(), 'APP');
   assert.deepEqual(await (await w.fetch(new Request(O + '/api/me', { headers: { cookie: old } }), env)).json(), { owner: true });
-  // A link code or a Statistics session of the owner is not an app session; an app session is not a link code.
+  // A link code or a token of another kind of the owner is not an app session; an app session is not a link code.
   const user = (kind) => { const b = `${kind}.${OWNER}.0.${exp}`; return `${b}.${sign(b)}`; };
   for (const kind of ['ulink', 'ssess', 'slink']) {
     assert.equal((await w.fetch(new Request(O + '/', { headers: { cookie: `__Host-bc_session=${user(kind)}` } }), env)).status, 401);
@@ -335,190 +332,7 @@ test('the sign-in page takes a pasted link; the owner is the owner in /api/me', 
   assert.equal((await w.fetch(new Request(O + '/api/me'), env)).status, 401);
 });
 
-// ---------- Statistics page ----------
-
 function kv() {
   const m = new Map();
   return { get: async (k, t) => (m.has(k) ? (t === 'json' ? JSON.parse(m.get(k)) : m.get(k)) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); }, m };
 }
-const statsFile = { v: 1, to: '2026-12-05', members: { 111: 'A', 222: 'B' }, days: { '2026-12-05': { t: 3, m: { 111: [2, 0], 222: [1, 1] } } }, alias: { 333: '444' } };
-const statsMsg = (hook, id, text = '/stats') => new Request(O + '/tg-hook', {
-  method: 'POST',
-  headers: { 'x-telegram-bot-api-secret-token': hook },
-  body: JSON.stringify({ message: { chat: { id, type: 'private' }, from: { id }, text } }),
-});
-
-test('/stats link works once, only for people in the file, and opens only the Statistics page', async () => {
-  const { env, sent } = setup();
-  env.STATS = kv();
-  env.STATS.m.set('stats', JSON.stringify({ ...statsFile, hiddenBy: { 111: ['222'], 333: ['111'] } }));
-  await w.fetch(new Request(O + '/setup'), env);
-  const hook = sent.find(([u]) => u.endsWith('/setWebhook'))[1].secret_token;
-  const cmds = sent.filter(([u]) => u.endsWith('/setMyCommands'));
-  assert.equal(cmds[0][1].commands.length, 1);
-  // A stranger gets nothing.
-  const before = sent.length;
-  await w.fetch(statsMsg(hook, 999), env);
-  assert.equal(sent.length, before);
-  // A member gets a link.
-  await w.fetch(statsMsg(hook, 111), env);
-  const code = sent.at(-1)[1].text.split('#')[1];
-  const login = () => w.fetch(new Request(O + '/api/stats-login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code }) }), env);
-  const ok = await login();
-  assert.equal(ok.status, 200);
-  assert.equal((await login()).status, 401); // one time
-  const cookie = ok.headers.get('set-cookie').split(';')[0];
-  const page = await w.fetch(new Request(O + '/stats', { headers: { cookie } }), env);
-  assert.equal(page.status, 200);
-  const data = await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie } }), env)).json();
-  assert.equal(data.me, '111');
-  assert.deepEqual(data.hidden, ['222']); // everyone gets only his own hidden people
-  assert.equal(data.rx, null); // no reactions sent yet
-  // Reactions: each person is given his own cut (put on his messages per reactor, put by him per author).
-  env.STATS.m.set('reactions', JSON.stringify({ lm: { 111: { 222: 2 }, 222: { 111: 4 }, 444: { 111: 3 } }, ml: { 111: { 222: 4 }, 222: { 111: 2 }, 444: { 111: 7 } }, co: { 111: { 222: 5 }, 444: { 222: 1 } }, liked: { 111: 9, 222: 8 } }));
-  env.STATS.m.set('rposts', JSON.stringify({ chat: '555', posts: { 222: [[9, '2026-12-05', 4, 'x']] } }));
-  const rx = (await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie } }), env)).json()).rx;
-  assert.deepEqual(rx.lm, { 222: 2 });
-  assert.deepEqual(rx.ml, { 222: 4 });
-  assert.deepEqual(rx.co, { 222: 5 }); // the people who liked the same messages as him
-  assert.deepEqual(rx.liked, { 111: 9, 222: 8 }); // how many messages each person liked, the base of the shares
-  assert.equal(rx.w, null); // tops 7-9 only once the weighted reactions are sent
-  env.STATS.m.set('reactionsW', JSON.stringify({ lm: { 111: { 222: 0.5 } }, ml: { 111: { 222: 1.5 } }, co: { 111: { 222: 0.6 } }, liked: { 111: 3.2 }, auth: { 222: 2.1 }, authN: { 222: 4 } }));
-  const rxw = (await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie } }), env)).json()).rx.w;
-  assert.deepEqual(rxw, { lm: { 222: 0.5 }, ml: { 222: 1.5 }, co: { 222: 0.6 }, liked: { 111: 3.2 }, auth: { 222: 2.1 }, authN: { 222: 4 } });
-  // The admin posts and reacts as the chat: he sees all three tops of the chat's author id.
-  await w.fetch(statsMsg(hook, 333), env);
-  const codeA = sent.at(-1)[1].text.split('#')[1];
-  const okA = await w.fetch(new Request(O + '/api/stats-login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code: codeA }) }), env);
-  const cookieA = okA.headers.get('set-cookie').split(';')[0];
-  const rx2 = (await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie: cookieA } }), env)).json()).rx;
-  assert.deepEqual([rx2.lm, rx2.ml, rx2.co], [{ 111: 3 }, { 111: 7 }, { 222: 1 }]);
-  // The most liked posts of a person, with the link to the chat.
-  const posts = await (await w.fetch(new Request(O + '/api/stats-posts?a=222', { headers: { cookie } }), env)).json();
-  assert.deepEqual(posts, { link: 'https://t.me/c/555/', posts: [[9, '2026-12-05', 4, 'x']], plain: [[9, '2026-12-05', 4, 'x']] });
-  // Without plain (an older file) the posts with a photo or a video are left out by their kind.
-  env.STATS.m.set('rposts', JSON.stringify({ chat: '555', posts: { 222: [[9, '2026-12-05', 4, '(фото)', 'photo'], [8, '2026-12-04', 3, 'y', '']] } }));
-  assert.deepEqual((await (await w.fetch(new Request(O + '/api/stats-posts?a=222', { headers: { cookie } }), env)).json()).plain, [[8, '2026-12-04', 3, 'y', '']]);
-  env.STATS.m.set('rposts', JSON.stringify({ chat: '555', posts: { 222: [[9, '2026-12-05', 4, 'x']] } }));
-  assert.equal((await w.fetch(new Request(O + '/api/stats-posts?a=222'), env)).status, 401);
-  // The page script sits in a template string, where a backslash would be lost: the post links check digits without one.
-  assert.ok(STATS_JS.includes("/^[0-9]+$/.test(String(p[0]))") && !/\\[dws]/.test(STATS_JS));
-  // Sad posts are shown only for a person who allowed it, himself too; the checkbox sets it only for the viewer.
-  env.STATS.m.set('rposts', JSON.stringify({ chat: '555', posts: { 111: [[9, '2026-12-05', 4, 'x'], [7, '2026-12-03', 3, 'sad']] }, happy: { 111: [[9, '2026-12-05', 4, 'x']] } }));
-  const mine = async () => (await (await w.fetch(new Request(O + '/api/stats-posts?a=111', { headers: { cookie } }), env)).json()).posts.map((p) => p[0]);
-  assert.deepEqual(await mine(), [9]);
-  assert.equal((await w.fetch(new Request(O + '/api/stats-sad-share', { method: 'POST', headers: { cookie }, body: '{"on":true}' }), env)).status, 401); // not from the page
-  assert.deepEqual(await (await w.fetch(new Request(O + '/api/stats-sad-share', { method: 'POST', headers: { cookie, origin: O }, body: '{"on":true}' }), env)).json(), { on: true });
-  assert.deepEqual(await mine(), [9, 7]);
-  assert.equal((await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie } }), env)).json()).sadShare, true);
-  await w.fetch(new Request(O + '/api/stats-sad-share', { method: 'POST', headers: { cookie, origin: O }, body: '{"on":false}' }), env);
-  assert.deepEqual(await mine(), [9]);
-  env.STATS.m.set('rposts', JSON.stringify({ chat: '555', posts: { 222: [[9, '2026-12-05', 4, 'x']] } }));
-  // A name of an object property is not a person.
-  assert.deepEqual((await (await w.fetch(new Request(O + '/api/stats-posts?a=__proto__', { headers: { cookie } }), env)).json()).posts, []);
-  // The Statistics session does not open the app.
-  const app = await w.fetch(new Request(O + '/', { headers: { cookie } }), env);
-  assert.equal(app.status, 401);
-  // An alias sees the posts of the chat as his own.
-  await w.fetch(statsMsg(hook, 333), env);
-  const code2 = sent.at(-1)[1].text.split('#')[1];
-  const ok2 = await w.fetch(new Request(O + '/api/stats-login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code: code2 }) }), env);
-  const d2 = await (await w.fetch(new Request(O + '/api/stats-data', { headers: { cookie: ok2.headers.get('set-cookie').split(';')[0] } }), env)).json();
-  assert.equal(d2.me, '444');
-});
-
-test('only the owner session can send the counted days', async () => {
-  const { env, sent } = setup();
-  env.STATS = kv();
-  const { code } = await linkCode(env, sent);
-  const ok = await w.fetch(new Request(O + '/api/login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code }) }), env);
-  const cookie = ok.headers.get('set-cookie').split(';')[0];
-  const push = (c) => w.fetch(new Request(O + '/api/stats-push', { method: 'POST', headers: { origin: O, cookie: c }, body: JSON.stringify({ data: { ...statsFile, hidden: [222, '555'], channels: [999], usernames: { 111: 'ann_k', 222: 'bad name', x: 'nope' }, inChat: [111, '2159', 'x'] } }) }), env);
-  assert.equal((await push('')).status, 401);
-  assert.equal((await push(cookie)).status, 200);
-  assert.equal(JSON.parse(env.STATS.m.get('stats')).members[111], 'A');
-  // The hidden people are the owner's own list: it is kept under the owner and given only to him.
-  assert.deepEqual(JSON.parse(env.STATS.m.get('stats')).hiddenBy[OWNER], ['222', '555']);
-  // The channels that posted are kept (and joined with the earlier ones) for the page, which keeps them out of the tops.
-  assert.deepEqual(JSON.parse(env.STATS.m.get('stats')).channels, ['999']);
-  // The usernames for the links on the page: only well-formed ones are kept.
-  assert.deepEqual(JSON.parse(env.STATS.m.get('stats')).usernames, { 111: 'ann_k' });
-  // The people in the chat now: only numeric ids are kept.
-  assert.deepEqual(JSON.parse(env.STATS.m.get('stats')).inChat, ['111', '2159']);
-  // The author picker of the app: all-time messages per author, for any signed-in person, not for strangers.
-  const ac = await (await w.fetch(new Request(O + '/api/author-counts', { headers: { cookie } }), env)).json();
-  assert.deepEqual(ac.counts, { 111: 2, 222: 1 });
-  assert.deepEqual(ac.inChat, ['111', '2159']);
-  assert.equal((await w.fetch(new Request(O + '/api/author-counts'), env)).status, 401);
-  // The reactions: only the owner sends them.
-  const rpush = (c) => w.fetch(new Request(O + '/api/stats-reactions-push', { method: 'POST', headers: { origin: O, cookie: c }, body: JSON.stringify({ data: { chat: '555', lm: { 111: { 222: 2 } }, ml: { 222: { 111: 2 } }, co: {}, names: { 777: 'Ex Member', x: 'bad', 778: 5 }, posts: { 111: [[9, '2026-12-05', 2, 'x']] } } }) }), env);
-  assert.equal((await rpush('')).status, 401);
-  assert.equal((await rpush(cookie)).status, 200);
-  assert.deepEqual(JSON.parse(env.STATS.m.get('reactions')).lm[111], { 222: 2 });
-  // Names of people who reacted (also of those who have left): only numeric ids and strings are kept.
-  assert.deepEqual(JSON.parse(env.STATS.m.get('reactions')).names, { 777: 'Ex Member' });
-  assert.deepEqual(JSON.parse(env.STATS.m.get('rposts')), { chat: '555', posts: { 111: [[9, '2026-12-05', 2, 'x']] }, plain: null, happy: null, happyPlain: null });
-  // The weighted reactions (tops 7-9): only the owner sends them, all six parts are needed.
-  const wpush = (c, data) => w.fetch(new Request(O + '/api/stats-reactions-push-w', { method: 'POST', headers: { origin: O, cookie: c }, body: JSON.stringify({ data }) }), env);
-  const wd = { lm: { 111: { 222: 0.5 } }, ml: {}, co: {}, liked: {}, auth: {}, authN: {} };
-  assert.equal((await wpush('', wd)).status, 401);
-  assert.equal((await wpush(cookie, { lm: {} })).status, 400);
-  assert.equal((await wpush(cookie, wd)).status, 200);
-  assert.deepEqual(JSON.parse(env.STATS.m.get('reactionsW')), wd);
-});
-
-test('recommendations: Gemini and the push are the owner\'s only, a viewer gets the lists only for people of his own top', async () => {
-  const { env, sent } = setup();
-  env.STATS = kv();
-  env.STATS.m.set('stats', JSON.stringify(statsFile));
-  env.STATS.m.set('reactions', JSON.stringify({ lm: { 111: { 222: 2 } }, ml: { 111: { 222: 4, 444: 1 } }, co: {}, liked: {} }));
-  const { code, hook } = await linkCode(env, sent);
-  const ok = await w.fetch(new Request(O + '/api/login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code }) }), env);
-  const owner = ok.headers.get('set-cookie').split(';')[0];
-  const push = (cookie, data) => w.fetch(new Request(O + '/api/stats-recs-push', { method: 'POST', headers: { cookie, origin: O }, body: JSON.stringify({ data }) }), env);
-  // The viewer's page.
-  await w.fetch(statsMsg(hook, 111), env);
-  const scode = sent.at(-1)[1].text.split('#')[1];
-  const sok = await w.fetch(new Request(O + '/api/stats-login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code: scode }) }), env);
-  const viewer = sok.headers.get('set-cookie').split(';')[0];
-  const ask = async (body, cookie = viewer) => w.fetch(new Request(O + '/api/stats-recs', { method: 'POST', headers: { cookie, origin: O }, body: JSON.stringify(body) }), env);
-  assert.deepEqual(await (await ask({ kind: 'mine', ids: ['222'] })).json(), { done: false });
-  assert.equal((await push(viewer, { done: true, people: {} })).status, 401);
-  assert.equal((await push(owner, { done: true, people: { 222: [['book', 'A'], ['podcast', 'P'], ['book', 'x'.repeat(200)]], 444: [['music', 'M']], 555: [['film', 'F']], abc: [['book', 'Z']] } })).status, 200);
-  assert.deepEqual(JSON.parse(env.STATS.m.get('recs')).people, { 222: [['book', 'A']], 444: [['music', 'M']], 555: [['film', 'F']] });
-  // 555 is not in the viewer's top «Ваши реакции»: not counted.
-  assert.deepEqual(await (await ask({ kind: 'mine', ids: ['222', '444', '555'] })).json(), { done: true, lists: { read: [['A', 1]], watch: [], listen: [['M', 1]] } });
-  assert.deepEqual((await (await ask({ kind: 'onme', ids: ['444'] })).json()).lists.listen, []);
-  assert.equal((await ask({ kind: 'all', ids: [] })).status, 400);
-  assert.equal((await ask({ kind: 'mine', ids: Array(11).fill('222') })).status, 400);
-  assert.equal((await w.fetch(new Request(O + '/api/stats-recs', { method: 'POST', headers: { cookie: viewer }, body: '{"kind":"mine","ids":[]}' }), env)).status, 401);
-  // Gemini: only the owner; only ids of the sent lines and known kinds come back.
-  const lines = [{ id: 5, who: 'p1', reply: 0, text: 'читайте 1984' }, { id: 6, who: 'p2', reply: 5, text: 'да' }];
-  const ai = (cookie, body) => w.fetch(new Request(O + '/api/stats-recs-ai', { method: 'POST', headers: { cookie, origin: O }, body: JSON.stringify(body) }), env);
-  env.GEMINI_KEY = 'k';
-  assert.equal((await ai(viewer, { lines })).status, 401);
-  assert.equal((await ai(owner, { lines: [{ id: 5, who: 'Name', reply: 0, text: 'x' }] })).status, 400);
-  const found = [{ id: 5, kind: 'book', title: ' 1984 (Оруэлл) ' }, { id: 7, kind: 'book', title: 'B' }, { id: 6, kind: 'game', title: 'G' }];
-  globalThis.fetch = async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ found }) }] } }] }));
-  assert.deepEqual(await (await ai(owner, { lines })).json(), { found: [[5, 'book', '1984 (Оруэлл)']] });
-});
-
-test('recommendations: context lines go to Gemini marked, but their finds are not returned', async () => {
-  const { env, sent } = setup();
-  env.STATS = kv();
-  env.GEMINI_KEY = 'k';
-  const { code } = await linkCode(env, sent);
-  const ok = await w.fetch(new Request(O + '/api/login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code }) }), env);
-  const owner = ok.headers.get('set-cookie').split(';')[0];
-  const ai = (body) => w.fetch(new Request(O + '/api/stats-recs-ai', { method: 'POST', headers: { cookie: owner, origin: O }, body: JSON.stringify(body) }), env);
-  const ctx = (id) => ({ id, who: 'p1', reply: 0, text: 'c', ctx: true });
-  const asked = { id: 9, who: 'p2', reply: 3, text: 'смотрите Шерлок' };
-  let prompt = '';
-  globalThis.fetch = async (u, o) => { prompt = JSON.parse(o.body).contents[0].parts[0].text; return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ found: [{ id: 3, kind: 'book', title: 'C' }, { id: 9, kind: 'series', title: 'Шерлок' }] }) }] } }] })); };
-  assert.deepEqual(await (await ai({ lines: [ctx(3), asked] })).json(), { found: [[9, 'series', 'Шерлок']] });
-  assert.match(prompt, /\[3\] p1 \(context\): c/);
-  // Only context, more than 15 context lines, or a wrong mark: refused.
-  assert.equal((await ai({ lines: [ctx(3)] })).status, 400);
-  assert.equal((await ai({ lines: [...Array.from({ length: 16 }, (_, i) => ctx(i + 1)), asked] })).status, 400);
-  assert.equal((await ai({ lines: [{ ...asked, ctx: 'yes' }] })).status, 400);
-});
