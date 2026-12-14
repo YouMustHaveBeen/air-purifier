@@ -52,8 +52,6 @@ function noteFlood(e, request) {
   // Only FLOOD_WAIT itself: the slow mode of a chat (SlowModeWaitError) is a FloodError too, but it limits only sending there.
   if (e instanceof errors.FloodWaitError && e.seconds) floodUntil = Math.max(floodUntil, Date.now() + e.seconds * 1000 + 1000);
 }
-// The seconds Telegram asked to wait in a FLOOD_WAIT error, 0 for any other error.
-export const floodSeconds = (e) => (e instanceof errors.FloodWaitError ? e.seconds || 0 : 0);
 export const floodLeft = () => Math.max(0, floodUntil - Date.now());
 export const isConnected = () => !!client?.connected;
 export const myId = () => (me ? me.id.toString() : '');
@@ -66,11 +64,6 @@ function saveSession() {
 
 export async function connect() {
   await client.connect();
-}
-
-// Closes the connection for good (destroy also stops the update loop, which would connect again after a plain disconnect).
-export async function disconnect() {
-  await client?.destroy();
 }
 
 export async function isAuthorized() {
@@ -146,14 +139,6 @@ export async function loginWithPhone({ phone, code, password, onError }) {
 export async function logout() {
   try { await client.invoke(new Api.auth.LogOut()); } catch {}
   try { await caches.delete(AV_CACHE); } catch {}
-}
-
-// The username of a user: the usual one, else the first active one of his collectible usernames (bought on Fragment, sent in another field).
-export function handleOf(u) {
-  if (!u) return '';
-  if (u.username) return u.username;
-  const c = (u.usernames || []).find((x) => x && x.active && x.username);
-  return c ? c.username : '';
 }
 
 export function displayName(e) {
@@ -262,13 +247,6 @@ export async function getHistory({ offsetId = 0, limit = 50 } = {}) {
   return [...r];
 }
 
-// A page of the history as Telegram sends it, without the parsing of getMessages: that one fails on a page that mentions a chat type
-// GramJS does not know (a Community), and the rebuild of the most liked posts on /admin reads the whole history.
-export async function rawHistory({ offsetId = 0, limit = 100 } = {}) {
-  const r = await client.invoke(new Api.messages.GetHistory({ peer, offsetId, offsetDate: 0, addOffset: 0, limit, maxId: 0, minId: 0, hash: bigInt(0) }));
-  return r.messages || [];
-}
-
 export const isSupergroup = () => info?.t === 'channel';
 export const chatId = () => (info ? info.id : '');
 export const isChannelId = (id) => entities.get(String(id))?.className === 'Channel';
@@ -356,96 +334,6 @@ export async function searchMembers(q) {
   const r = await client.invoke(new Api.channels.GetParticipants({ channel: inputChannel(), filter: new Api.ChannelParticipantsSearch({ q: q || '' }), offset: 0, limit: 100, hash: bigInt(0) }));
   (r.users || []).forEach(rememberEntity);
   return (r.users || []).filter((u) => !u.deleted).map((u) => ({ id: u.id.toString(), name: displayName(u), username: u.username || '' }));
-}
-
-// Usernames of the chat members { userId: username } (only those who have one). REQUEST BUDGET EXCEPTION: ceil(members / 200) requests, at most once a day when the Statistics page data is sent.
-// The people in the chat now: { usernames: { id: username }, ids: [every member id] }.
-export async function chatMembers() {
-  if (info.t !== 'channel') return { usernames: {}, ids: [] };
-  const out = {};
-  const ids = [];
-  for (let offset = 0; offset < 20000; offset += 200) {
-    const r = await client.invoke(new Api.channels.GetParticipants({ channel: inputChannel(), filter: new Api.ChannelParticipantsRecent(), offset, limit: 200, hash: bigInt(0) }));
-    for (const u of r.users || []) {
-      if (u.deleted) continue;
-      ids.push(u.id.toString());
-      const un = handleOf(u);
-      if (un) out[u.id.toString()] = un;
-    }
-    if ((r.participants || []).length < 200) break;
-  }
-  return { usernames: out, ids };
-}
-
-// Who put reactions on a message: the ids of the reactors, one entry per reaction (more than one request only for a message with over 100 reactions).
-// The popup list of reactions (getReactionsList) asks only the first page and keeps names; this one is for the Statistics data on /admin.
-// `names` gets { id: name } of the people in the answer: Telegram sends them with it, also for people who have left the chat; `usernames` gets their usernames;
-// `each` gets [id, reaction] for every reaction (an emoji, or 'c' and the id of a custom emoji).
-export async function messageReactors(id, names = {}, usernames = {}, each = []) {
-  const out = [];
-  let offset;
-  for (let i = 0; i < 20; i++) {
-    const r = await client.invoke(new Api.messages.GetMessageReactionsList({ peer, id, limit: 100, offset }));
-    for (const p of r.reactions || []) {
-      const who = peerIdStr(p.peerId);
-      if (!who) continue;
-      out.push(who);
-      const re = p.reaction;
-      each.push([who, re?.emoticon || (re?.documentId != null ? 'c' + re.documentId.toString() : '?')]);
-    }
-    for (const u of r.users || []) {
-      if (u?.id == null || u.deleted) continue;
-      names[u.id.toString()] = displayName(u).slice(0, 80);
-      const un = handleOf(u);
-      if (un) usernames[u.id.toString()] = un;
-    }
-    if (!r.nextOffset) break;
-    offset = r.nextOffset;
-  }
-  return out;
-}
-
-// Usernames of people found by one of their messages in the chat ({ userId: messageId }), also of people who have left it: { userId: username }.
-// REQUEST BUDGET EXCEPTION: one request per 100 people, once for each person on /admin (see findUsernames in stats.js).
-export async function usernamesByMessages(byUser) {
-  const items = Object.entries(byUser).map(([userId, msgId]) => new Api.InputUserFromMessage({ peer, msgId: Number(msgId), userId: bigInt(userId) }));
-  const out = {};
-  for (const u of await client.invoke(new Api.users.GetUsers({ id: items }))) {
-    const un = u && u.className === 'User' ? handleOf(u) : '';
-    if (un) out[u.id.toString()] = un;
-  }
-  return out;
-}
-
-// GramJS waits out a FLOOD_WAIT shorter than this many seconds by itself and repeats the request. /admin sets 0: it waits on its own and slows down.
-export function setFloodSleep(seconds) { client.floodSleepThreshold = seconds; }
-
-// Numeric id of a user by @username, or '' when not found. REQUEST BUDGET EXCEPTION: one request when the Statistics page data is sent.
-export async function resolveUserId(username) {
-  try {
-    const r = await client.invoke(new Api.contacts.ResolveUsername({ username }));
-    return (r.users || [])[0]?.id.toString() || '';
-  } catch { return ''; }
-}
-
-// The plain emoji that custom emoji stand for: { custom emoji id: emoji }, up to 200 per request.
-export async function customEmojiAlts(ids) {
-  const docs = await client.invoke(new Api.messages.GetCustomEmojiDocuments({ documentId: ids.map((d) => bigInt(d)) }));
-  const out = {};
-  for (const d of docs || []) {
-    const a = (d.attributes || []).find((x) => x.className === 'DocumentAttributeCustomEmoji');
-    if (a && d.id) out[d.id.toString()] = a.alt || '';
-  }
-  return out;
-}
-
-// Messages by their ids as Telegram sends them, without the parsing of getMessages (see rawHistory): up to 100 per request.
-export async function rawByIds(ids) {
-  const id = ids.map((n) => new Api.InputMessageID({ id: n }));
-  const r = info.t === 'channel'
-    ? await client.invoke(new Api.channels.GetMessages({ channel: inputChannel(), id }))
-    : await client.invoke(new Api.messages.GetMessages({ id }));
-  return r.messages || [];
 }
 
 export async function getByIds(ids) {

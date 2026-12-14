@@ -310,11 +310,9 @@ test('the old owner cookie still opens the app; tokens of other kinds do not', a
   const old = `__Host-bc_session=session.${exp}.${sign(`session.${exp}`)}`;
   assert.equal(await (await w.fetch(new Request(O + '/', { headers: { cookie: old } }), env)).text(), 'APP');
   assert.deepEqual(await (await w.fetch(new Request(O + '/api/me', { headers: { cookie: old } }), env)).json(), { owner: true });
-  // A link code or a token of another kind of the owner is not an app session; an app session is not a link code.
+  // A link code of the owner is not an app session; an app session is not a link code.
   const user = (kind) => { const b = `${kind}.${OWNER}.0.${exp}`; return `${b}.${sign(b)}`; };
-  for (const kind of ['ulink', 'ssess', 'slink']) {
-    assert.equal((await w.fetch(new Request(O + '/', { headers: { cookie: `__Host-bc_session=${user(kind)}` } }), env)).status, 401);
-  }
+  assert.equal((await w.fetch(new Request(O + '/', { headers: { cookie: `__Host-bc_session=${user('ulink')}` } }), env)).status, 401);
   assert.equal((await w.fetch(new Request(O + '/api/login', { method: 'POST', headers: { origin: O }, body: JSON.stringify({ code: user('usess') }) }), env)).status, 401);
   assert.equal((await w.fetch(new Request(O + '/', { headers: { cookie: `__Host-bc_session=${user('usess')}` } }), env)).status, 200);
 });

@@ -1,5 +1,5 @@
 // Names typed in Cyrillic find Latin names and back: both sides become one rough Latin spelling, and that is compared.
-// «лиза» finds «Елизавета» and «Liza», «hristina» finds «Христина». The /stats page gets the same function as text.
+// «лиза» finds «Елизавета» and «Liza», «hristina» finds «Христина».
 export function nameKey(s) {
   const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', ґ: 'g', д: 'd', е: 'e', ё: 'e', є: 'ye', ж: 'zh', з: 'z', и: 'i', і: 'i', ї: 'yi', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya' };
   let t = '';
