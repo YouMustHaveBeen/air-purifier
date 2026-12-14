@@ -204,7 +204,7 @@ async function catchUpStats() {
   return !tg.floodLeft();
 }
 
-// The history for the totals after the start. If FLOOD_WAIT stopped it, it runs again after the wait. (The Statistics data is made on /admin, not here.)
+// The history for the totals after the start. If FLOOD_WAIT stopped it, it runs again after the wait.
 let catchUpDone = false;
 async function catchUpAfterStart() {
   if (!catchUpDone) catchUpDone = await catchUpStats();
@@ -220,16 +220,17 @@ function applySinceLink() {
   if (sec > 0 && sec < Date.now() / 1000) F.setStatsSince(sec);
 }
 
-// A post opened from the Statistics page: the link /#m=<id> opens the app at that message, and while this tab is open
-// the page sends the next ones over the channel «air-purifier-jump» (the same browser), so the app jumps without loading again.
+// A message opened by its link /#m=<id> (a right click on a found message, see the search): the app opens at that message.
+// The same link opened again in this tab changes only the hash: no new load, so it is read on hashchange too.
 function wireMessageLinks() {
-  const m = /^#m=(\d+)$/.exec(location.hash);
-  if (m) {
+  const fromHash = () => {
+    const m = /^#m=(\d+)$/.exec(location.hash);
+    if (!m) return;
     history.replaceState(null, '', location.pathname + location.search);
     jumpTo(Number(m[1]));
-  }
-  if (!('BroadcastChannel' in window)) return;
-  new BroadcastChannel('air-purifier-jump').onmessage = (e) => { const id = Number(e.data?.m); if (id > 0) jumpTo(id); };
+  };
+  fromHash();
+  addEventListener('hashchange', fromHash);
 }
 
 async function loadUnreadReactions() {
@@ -272,12 +273,14 @@ function setOutRead(maxId) {
   render();
 }
 
-// Hidden people are left out of the reactor avatars; the numbers stay as Telegram counts them.
+// Hidden people are left out of the reactor avatars. When Telegram names every reactor (3 reactions or fewer), their reactions
+// leave the number too, and a reaction put only by hidden people is not shown; with more, the number stays as Telegram counts it.
 function withoutHidden(reactions) {
-  return reactions.map((r) => {
-    if (!r.peers) return r;
+  return reactions.flatMap((r) => {
+    if (!r.peers) return [r];
     const peers = r.peers.filter((p) => !F.isHiddenUser(p));
-    return { ...r, peers: peers.length ? peers : null };
+    if (!peers.length && !r.mine) return [];
+    return [{ ...r, count: r.count - (r.peers.length - peers.length), peers: peers.length ? peers : null }];
   });
 }
 
@@ -460,20 +463,36 @@ function setPhoto(box, url) {
   box.appendChild(img);
 }
 
+// A feed photo that did not load (it stays gray) tries again when it comes on screen again after leaving it, or on a tap.
+function loadFeedPhoto(box) {
+  const id = Number(box.dataset.mid || box.closest('[data-id]').dataset.id);
+  const m = F.get(id);
+  if (!m) return;
+  delete box.dataset.failed;
+  tg.downloadPhoto(m, feedPhotoSize(m.media.photo)?.type).then((buf) => {
+    const url = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+    mediaUrls.set(id, url);
+    const live = box.isConnected ? box : msgsEl.querySelector(`.photo[data-mid="${id}"]`) || nodes.get(id)?.el.querySelector('.photo');
+    if (live) setPhoto(live, url);
+  }).catch((e) => {
+    console.warn(`Photo of message ${id} did not load:`, e);
+    if (!box.isConnected) return;
+    box.dataset.failed = 'in';
+    mediaObserver.observe(box);
+  });
+}
+
 const mediaObserver = new IntersectionObserver((entries) => {
   for (const e of entries) {
-    if (!e.isIntersecting) continue;
     const box = e.target;
+    if (box.dataset.failed) {
+      if (!e.isIntersecting) box.dataset.failed = 'out';
+      else if (box.dataset.failed === 'out') { mediaObserver.unobserve(box); loadFeedPhoto(box); }
+      continue;
+    }
+    if (!e.isIntersecting) continue;
     mediaObserver.unobserve(box);
-    const id = Number(box.dataset.mid || box.closest('[data-id]').dataset.id);
-    const m = F.get(id);
-    if (!m) continue;
-    tg.downloadPhoto(m, feedPhotoSize(m.media.photo)?.type).then((buf) => {
-      const url = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
-      mediaUrls.set(id, url);
-      const live = box.isConnected ? box : msgsEl.querySelector(`.photo[data-mid="${id}"]`) || nodes.get(id)?.el.querySelector('.photo');
-      if (live) setPhoto(live, url);
-    }).catch(() => {});
+    loadFeedPhoto(box);
   }
 }, { root: list, rootMargin: '400px' });
 
@@ -487,8 +506,9 @@ async function openPhoto(id, album = []) {
   const v = $('#viewer');
   resetZoom();
   v.innerHTML = '';
-  if (mediaUrls.has(id)) { const i = new Image(); i.src = mediaUrls.get(id); v.appendChild(i); }
   v.hidden = false;
+  if (mediaUrls.has(id)) { const i = new Image(); i.src = mediaUrls.get(id); fitPhoto(i, m); v.appendChild(i); }
+  viewerButtons(v);
   try {
     const buf = await tg.downloadFull(m);
     if (v.hidden || viewerId !== id) return;
@@ -497,8 +517,31 @@ async function openPhoto(id, album = []) {
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
     viewerUrl = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
     img.src = viewerUrl;
+    fitPhoto(img, m);
     v.appendChild(img);
-  } catch {}
+    viewerButtons(v);
+  } catch (e) { console.warn(`Photo of message ${id} did not load in the viewer:`, e); }
+}
+
+// A photo in the viewer has its own size (of the full photo), never more than the screen: the small copy from the feed shown first
+// has the same size, so nothing jumps when the full photo comes.
+function fitPhoto(img, m) {
+  const sizes = (m?.media?.photo?.sizes || []).filter((x) => x.w && x.h);
+  if (!sizes.length) return;
+  const big = sizes.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
+  const v = $('#viewer');
+  const k = Math.min(1, v.clientWidth / big.w, v.clientHeight / big.h);
+  img.style.width = Math.round(big.w * k) + 'px';
+  img.style.height = Math.round(big.h * k) + 'px';
+}
+
+// The viewer's buttons: × closes (also a zoomed photo), ‹ and › go to the previous and next photo of the album, shown only when there is one.
+function viewerButtons(v) {
+  const i = viewerAlbum.indexOf(viewerId);
+  const b = (cls, step, text) => { const x = document.createElement('button'); x.className = 'vb ' + cls; x.dataset.step = step; x.textContent = text; v.appendChild(x); };
+  b('vx', 0, '×');
+  if (i > 0) b('vp', -1, '‹');
+  if (i >= 0 && i < viewerAlbum.length - 1) b('vn', 1, '›');
 }
 
 // The full photo is released when the viewer closes: a phone keeps only a few of them in memory.
@@ -564,7 +607,8 @@ async function openDoc(box, id) {
       box.appendChild(a);
       a.click();
     }
-  } catch {
+  } catch (e) {
+    console.warn(`File of message ${id} did not load:`, e);
     delete box.dataset.loaded;
     if (small) small.textContent = T.tapToLoad;
   }
@@ -586,6 +630,39 @@ const readObserver = new IntersectionObserver((entries) => {
 function scheduleRead() {
   clearTimeout(readTimer);
   readTimer = setTimeout(applyRead, 600);
+}
+
+// A second after the feed stops scrolling, the reactions of the messages on screen are asked anew in one request;
+// not while the previous one is still waiting, nor while Telegram asks to wait (FLOOD_WAIT).
+let reactionsTimer = null;
+let reactionsBusy = false;
+let reactionsPausedUntil = 0;
+function scheduleReactions() {
+  clearTimeout(reactionsTimer);
+  reactionsTimer = setTimeout(refreshReactions, 1000);
+}
+async function refreshReactions() {
+  if (reactionsBusy || !feedReady || document.visibilityState !== 'visible' || $('#chat').hidden || Date.now() < reactionsPausedUntil) return;
+  const box = list.getBoundingClientRect();
+  const ids = new Set();
+  for (const el of msgsEl.querySelectorAll('[data-id]')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom < box.top || r.top > box.bottom) continue;
+    ids.add(Number(el.dataset.id));
+    el.querySelectorAll('[data-mid]').forEach((x) => ids.add(Number(x.dataset.mid)));
+  }
+  const onScreen = [...ids].filter((id) => id > 0 && F.get(id)?.className === 'Message');
+  if (!onScreen.length) return;
+  reactionsBusy = true;
+  try {
+    const got = await tg.messagesReactions(onScreen);
+    for (const { id, reactions } of got) F.updateMessageReactions(id, reactions, tg.unreadReactionsOf(reactions));
+    if (got.length) render();
+  } catch (e) {
+    if (/^FLOOD/.test(e?.errorMessage || '')) reactionsPausedUntil = Date.now() + (e.seconds || 60) * 1000;
+  } finally {
+    reactionsBusy = false;
+  }
 }
 
 // The page was hidden with the feed at its bottom: messages that came meanwhile are not to be marked read at once.
@@ -638,8 +715,14 @@ function setFab(id, count, show) {
   b.querySelector('i').textContent = count ? String(count) : '';
 }
 
-let unreadCount = 0; // from the last count, for the down button while scrolling
-const updateDownFab = () => setFab('#fab-down', unreadCount, !!F.state.view || !atBottom() || !!returnId);
+let unreadCount = 0; // from the last count
+// The down arrow has no number: the unread messages have their own green button with the number (#fab-unread).
+const updateDownFab = () => setFab('#fab-down', 0, !!F.state.view || !atBottom() || !!returnId);
+function updateUnreadFab() {
+  const b = $('#fab-unread');
+  b.hidden = !unreadCount;
+  b.querySelector('span').textContent = unreadCount ? String(unreadCount) : '';
+}
 
 function updateFabs() {
   if (F.tally()) shared.saveStats();
@@ -653,6 +736,7 @@ function updateFabs() {
   setFab('#fab-mentions', c.mentions.length, c.mentions.length > 0);
   unreadCount = c.unread.length;
   updateDownFab();
+  updateUnreadFab();
   document.title = c.unread.length ? `(${c.unread.length}) ${title()}` : title();
   if ('setAppBadge' in navigator) {
     (c.unread.length ? navigator.setAppBadge(c.unread.length) : navigator.clearAppBadge()).catch(() => {});
@@ -904,16 +988,16 @@ function closePinlist() {
   $('#pinlist').hidden = true;
 }
 
-// For 3 seconds after a jump the message is kept at the top while what is above it loads (older messages, link previews, stickers):
-// every change of the feed's size puts it back. Scrolling by hand (wheel, touch, keys, mouse) ends the hold at once.
+// After a jump the message is kept at the top while what is around it loads (older messages, photos, link previews, stickers, reactions):
+// every change of the feed's size puts it back. The hold has no time limit (a phone may load for long, and iPhone browsers do not keep the
+// scroll place themselves); the first touch of the feed by hand (wheel, touch, keys, mouse) ends it.
 let hold = null;
 const feedSize = new ResizeObserver(() => {
   if (!hold) return;
-  if (Date.now() > hold.until) { hold = null; return; }
   nodes.get(hold.id)?.el?.scrollIntoView({ block: 'start' });
 });
 function holdAt(id) {
-  hold = { id, until: Date.now() + 3000 };
+  hold = { id };
   feedSize.observe(msgsEl);
 }
 const letGo = () => { hold = null; };
@@ -933,7 +1017,7 @@ async function jumpTo(id) {
   if (!el) return;
   // The message goes first at the top of the feed (as far as the loaded messages below it let it).
   el.scrollIntoView({ block: 'start' });
-  // A jump made while the page is hidden (from the Statistics page) is where the feed should be on return, not the unread divider.
+  // A jump made while the page is hidden is where the feed should be on return, not the unread divider.
   hiddenAtBottom = false;
   holdAt(id);
   el.classList.remove('flash');
@@ -980,36 +1064,13 @@ async function pickSearchAuthor() {
   sheet.hidden = false;
   const list = sheet.querySelector('#from-list');
   let seq = 0;
-  // All-time messages per author from the Statistics data (one request when the list opens): the list goes by them, most first.
-  const counts = fetch('/api/author-counts').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const load = async () => {
     const my = ++seq;
     try {
       const query = sheet.querySelector('#from-q').value.trim();
-      const C = await counts;
-      const n = (id) => C?.counts?.[id] || 0;
-      let members;
-      // The people in the chat now who have written (the group itself among them: an anonymous admin's messages are signed so), most messages first.
-      const now = Array.isArray(C?.inChat) ? new Set(C.inChat.map(String)) : null;
-      // all: also the people who have left (a typed name finds anyone who ever wrote).
-      const writers = (all = false) => Object.keys(C.counts).filter((id) => !F.isHiddenUser(id) && (all || id === tg.chatId() || !now || now.has(id)))
-        .sort((a, b) => n(b) - n(a))
-        .map((id) => ({ id, name: id === tg.chatId() ? title() : tg.nameOf(id) || C.names?.[id] || id, username: C.usernames?.[id] || '' }));
-      if (!query && C?.counts) {
-        // No name typed: the first 100 of them.
-        members = writers().slice(0, 100);
-      } else {
-        members = (await tg.searchMembers(query.replace(/^@/, ''))).filter((u) => !F.isHiddenUser(u.id));
-        // The group itself: that is how an anonymous admin's messages are signed.
-        if (nameMatches(title(), query)) members.unshift({ id: tg.chatId(), name: title(), username: '' });
-        // Telegram finds names only as typed and only people in the chat now: the writers whose name matches, also in the other alphabet (лиза → Liza),
-        // and also the ones who have left, are added from the counts.
-        if (C?.counts) {
-          const have = new Set(members.map((u) => String(u.id)));
-          for (const u of writers(true)) if (!have.has(u.id) && (nameMatches(u.name, query) || nameMatches(u.username, query))) members.push(u);
-          members.sort((a, b) => n(b.id) - n(a.id));
-        }
-      }
+      const members = (await tg.searchMembers(query.replace(/^@/, ''))).filter((u) => !F.isHiddenUser(u.id));
+      // The group itself: that is how an anonymous admin's messages are signed.
+      if (nameMatches(title(), query)) members.unshift({ id: tg.chatId(), name: title(), username: '' });
       if (my !== seq) return;
       list.innerHTML = members.map((u) => `<button class="row from-row" data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span class="rav-big" data-uid="${esc(u.id)}" style="background-color:${nameColor(u.id)}">${esc(([...u.name.trim()][0] || '?').toUpperCase())}</span><span><b>${esc(u.name)}</b>${u.username ? `<small data-tg="${esc(u.username)}">@${esc(u.username)}</small>` : ''}</span></button>`).join('');
       list.querySelectorAll('.rav-big').forEach((av) => avatarOf(av.dataset.uid).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } }));
@@ -1026,11 +1087,9 @@ async function pickSearchAuthor() {
     sheet.onclick = null;
     searchFrom = { id: r.dataset.uid, name: r.dataset.name };
     closeFloating();
-    // Someone not known in this session (who has left): one of their posts from the Statistics data (its cookie) brings their access hash.
+    // Someone not known in this session: the username brings their access hash.
     const uid = r.dataset.uid;
-    const known = tg.isKnown(uid);
-    (known ? Promise.resolve() : fetch('/api/stats-posts?a=' + encodeURIComponent(uid)).then((x) => (x.ok ? x.json() : null)).catch(() => null)
-      .then((d) => tg.knowAuthor(uid, r.querySelector('[data-tg]')?.dataset.tg, d?.posts?.[0]?.[0]))).finally(runSearch);
+    (tg.isKnown(uid) ? Promise.resolve() : tg.knowAuthor(uid, r.querySelector('[data-tg]')?.dataset.tg)).finally(runSearch);
   };
   load();
   sheet.querySelector('#from-q').focus();
@@ -1402,6 +1461,14 @@ function clearComposer() {
   setPhotoAttachment(null);
 }
 
+// After a message is sent (or an edit saved) the emoji panel closes and its button shows ☺ again.
+function closeEmojiPanel() {
+  const panel = $('#emoji-panel');
+  if (panel.hidden) return;
+  panel.hidden = true;
+  $('#emoji-btn').textContent = '☺';
+}
+
 // Puts one of our own messages back into the composer; sending then saves the change instead of posting.
 function setEdit(id) {
   editId = id;
@@ -1531,6 +1598,7 @@ async function send() {
     try {
       const m = await tg.editText(editId, text, [...entities, ...keptEntities(editOrig, text)]);
       clearComposer();
+      closeEmojiPanel();
       if (m) F.add([m]);
       render();
     } catch {
@@ -1548,6 +1616,7 @@ async function send() {
       ? await tg.sendPhoto(pendingPhoto.bytes, text, entities, replyToId)
       : await tg.sendText(text, entities, replyToId, replyQuote);
     clearComposer();
+    closeEmojiPanel();
     F.state.view = null; // the sent message is at the bottom of the live feed
     if (m) {
       F.add([m]);
@@ -1718,9 +1787,10 @@ function wire() {
     updateHeaderDate();
     if (list.scrollTop < 400) loadOlder();
     if (F.state.view && list.scrollHeight - list.scrollTop - list.clientHeight < 400) loadNewer();
-    // Scrolling changes only whether the down button shows; the counters follow the data (and the read mark, after scrolling stops).
+    // Scrolling changes only whether the down button shows; the counters follow the data (and the read mark and the reactions on screen, after scrolling stops).
     updateDownFab();
     scheduleRead();
+    scheduleReactions();
   }, { passive: true });
 
   let clickTimer = null;
@@ -1753,6 +1823,7 @@ function wire() {
     if (q) { returnId = id; jumpTo(Number(q.dataset.jump)); return; }
     const ph = t.closest('.photo');
     if (ph) {
+      if (ph.dataset.failed) { mediaObserver.unobserve(ph); loadFeedPhoto(ph); }
       const album = [...msgEl.querySelectorAll('.photo[data-mid]')].map((x) => Number(x.dataset.mid));
       openPhoto(Number(ph.dataset.mid || id), album);
       return;
@@ -1861,6 +1932,12 @@ function wire() {
     }
   });
   resetZoom = wireZoom($('#viewer'), closeViewer, stepViewer);
+  $('#viewer').addEventListener('click', (e) => {
+    const b = e.target.closest('.vb');
+    if (!b) return;
+    const step = Number(b.dataset.step);
+    if (step) stepViewer(step); else closeViewer();
+  });
   document.addEventListener('keydown', (e) => {
     if ($('#viewer').hidden) return;
     if (e.key === 'ArrowRight') stepViewer(1);
@@ -1914,12 +1991,17 @@ function wire() {
   $('#fab-down').addEventListener('click', () => {
     // After a jump by a quote, first back to the message the quote was in.
     if (returnId) { const back = returnId; returnId = null; jumpTo(back); return; }
-    // From a jump stretch, back to the latest messages.
-    if (F.state.view) { F.state.view = null; render({ stick: false }); scrollToBottom(); return; }
+    // From a jump stretch, back to the main feed; then to the latest messages.
+    if (F.state.view) { F.state.view = null; render({ stick: false }); }
+    scrollToBottom();
+  });
+  // The green button with the number of unread messages: always to the first unread one (out of a jump stretch first).
+  $('#fab-unread').addEventListener('click', () => {
     const first = F.counters().unread[0];
-    const el = first && nodes.get(first)?.el;
-    if (el && el.getBoundingClientRect().top > list.getBoundingClientRect().bottom) jumpTo(first);
-    else scrollToBottom();
+    if (!first) return;
+    returnId = null;
+    if (F.state.view) { F.state.view = null; render({ stick: false }); }
+    jumpTo(first);
   });
   longPress($('#fabs'), '#fab-mentions', () => {
     F.markMentionsSeen(F.counters().mentions);
@@ -1934,7 +2016,7 @@ function wire() {
   });
   $('#fab-reactions').title = T.fabReactions;
   $('#fab-mentions').title = T.fabMentions;
-  $('#fab-down').title = T.fabNew;
+  $('#fab-unread').title = T.fabNew;
 
   // Composer
   input.dataset.placeholder = T.messagePlaceholder;
@@ -2005,6 +2087,13 @@ function wire() {
     const id = Number(r.dataset.id);
     closeSearch();
     jumpTo(id);
+  });
+  // On a computer a right click on a found message opens it in a new tab of the app (the link #m=<id>, see wireMessageLinks); this search stays as it is.
+  $('#search-res').addEventListener('contextmenu', (e) => {
+    const r = e.target.closest('.sr');
+    if (!r || coarse) return;
+    e.preventDefault();
+    window.open(location.pathname + location.search + '#m=' + Number(r.dataset.id), '_blank', 'noopener');
   });
 
   // On a wide window the screen is a centered column; the wheel over the empty sides scrolls the visible screen too.

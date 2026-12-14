@@ -1,4 +1,4 @@
-// Zoom of the open photo: two fingers pinch it (and move it), one finger moves a zoomed photo, a double tap zooms in and out, the mouse wheel zooms on a computer.
+// Zoom of the open photo: two fingers pinch it (and move it), one finger moves a zoomed photo, a double tap zooms in and out, the mouse wheel and a touchpad pinch zoom on a computer, a touchpad swipe sideways turns the photos of an album.
 // A tap on a photo that is not zoomed closes the viewer; the state is reset each time a photo is opened or closed.
 const MAX = 5;
 const DOUBLE = 2.5;
@@ -38,6 +38,8 @@ export function wireZoom(viewer, close, swipe = () => {}) {
   const two = () => { const [a, b] = [...pointers.values()]; return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx: (a.x + b.x) / 2 - viewer.clientWidth / 2, cy: (a.y + b.y) / 2 - viewer.clientHeight / 2 }; };
 
   viewer.addEventListener('pointerdown', (e) => {
+    // The viewer's buttons (close, previous, next) get their own click.
+    if (e.target.closest('button')) return;
     try { viewer.setPointerCapture(e.pointerId); } catch {}
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.size === 2) { const p = two(); pinch = { dist: p.dist, s, tx, ty, cx: p.cx, cy: p.cy }; down = null; }
@@ -74,6 +76,9 @@ export function wireZoom(viewer, close, swipe = () => {}) {
     }
     const d = down;
     down = null;
+    // A phone may send no moves during a swipe: where the finger went down and came up decides too, so a swipe is never taken for a tap
+    // (two of them for a double tap that zooms).
+    if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) d.moved = true;
     if (d && d.moved && s === 1) {
       const dx = e.clientX - d.x;
       if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(e.clientY - d.y)) swipe(dx < 0 ? 1 : -1);
@@ -93,10 +98,26 @@ export function wireZoom(viewer, close, swipe = () => {}) {
   };
   viewer.addEventListener('pointerup', up);
   viewer.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); pinch = null; down = null; });
+  // A two-finger swipe sideways on a touchpad comes as wheel events with deltaX: it goes to the next photo, once per gesture
+  // (the sum of one gesture over 80 px; a pause of 300 ms ends the gesture). A pinch on a touchpad (ctrlKey) and the wheel up and down zoom.
+  let side = 0;
+  let sideAt = 0;
+  let sideDone = false;
   viewer.addEventListener('wheel', (e) => {
     e.preventDefault();
+    if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      const now = Date.now();
+      if (now - sideAt > 300) { side = 0; sideDone = false; }
+      sideAt = now;
+      if (s > 1) { tx -= e.deltaX; clamp(); apply(); return; }
+      side += e.deltaX;
+      if (!sideDone && Math.abs(side) > 80) { sideDone = true; swipe(side > 0 ? 1 : -1); }
+      return;
+    }
+    // A sideways gesture that ends with a little up or down is not taken for zoom.
+    if (!e.ctrlKey && Date.now() - sideAt < 300) return;
     const c = mid(e);
-    zoomAt(s * Math.exp(-e.deltaY * 0.002), c.x, c.y);
+    zoomAt(s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), c.x, c.y);
   }, { passive: false });
 
   return () => { s = 1; tx = 0; ty = 0; pointers.clear(); pinch = null; down = null; lastTap = 0; apply(); };

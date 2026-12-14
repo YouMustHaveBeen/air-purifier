@@ -45,14 +45,13 @@ let floodUntil = 0;
 // (messages.Search is not here: it also loads the shared file and the pinned messages.)
 const OWN_LIMIT = new Set(['contacts.ResolveUsername', 'channels.GetParticipants', 'messages.SendMessage', 'messages.SendMedia',
   'messages.EditMessage', 'messages.SendReaction', 'messages.ForwardMessages', 'messages.DeleteMessages', 'channels.DeleteMessages',
-  'messages.ReadHistory', 'channels.ReadHistory', 'messages.ReadMentions', 'messages.ReadReactions', 'messages.GetMessageReactionsList']);
+  'messages.ReadHistory', 'channels.ReadHistory', 'messages.ReadMentions', 'messages.ReadReactions', 'messages.GetMessageReactionsList',
+  'messages.GetMessagesReactions']);
 function noteFlood(e, request) {
   if (request && OWN_LIMIT.has(request.className)) return;
   // Only FLOOD_WAIT itself: the slow mode of a chat (SlowModeWaitError) is a FloodError too, but it limits only sending there.
   if (e instanceof errors.FloodWaitError && e.seconds) floodUntil = Math.max(floodUntil, Date.now() + e.seconds * 1000 + 1000);
 }
-// The seconds Telegram asked to wait in a FLOOD_WAIT error, 0 for any other error.
-export const floodSeconds = (e) => (e instanceof errors.FloodWaitError ? e.seconds || 0 : 0);
 export const floodLeft = () => Math.max(0, floodUntil - Date.now());
 export const isConnected = () => !!client?.connected;
 export const myId = () => (me ? me.id.toString() : '');
@@ -65,11 +64,6 @@ function saveSession() {
 
 export async function connect() {
   await client.connect();
-}
-
-// Closes the connection for good (destroy also stops the update loop, which would connect again after a plain disconnect).
-export async function disconnect() {
-  await client?.destroy();
 }
 
 export async function isAuthorized() {
@@ -253,13 +247,6 @@ export async function getHistory({ offsetId = 0, limit = 50 } = {}) {
   return [...r];
 }
 
-// A page of the history as Telegram sends it, without the parsing of getMessages: that one fails on a page that mentions a chat type
-// GramJS does not know (a Community), and the rebuild of the most liked posts on /admin reads the whole history.
-export async function rawHistory({ offsetId = 0, limit = 100 } = {}) {
-  const r = await client.invoke(new Api.messages.GetHistory({ peer, offsetId, offsetDate: 0, addOffset: 0, limit, maxId: 0, minId: 0, hash: bigInt(0) }));
-  return r.messages || [];
-}
-
 export const isSupergroup = () => info?.t === 'channel';
 export const chatId = () => (info ? info.id : '');
 export const isChannelId = (id) => entities.get(String(id))?.className === 'Channel';
@@ -320,7 +307,7 @@ export async function getRanks() {
 }
 
 // A person picked as the author of a search who is not known in this session yet (someone who has left the chat and whose messages
-// are not loaded): Telegram needs their access hash. It comes with one of their messages (msgId, e.g. from the Statistics data),
+// are not loaded): Telegram needs their access hash. It comes with one of their messages (msgId),
 // else from their username. Without either the search goes on by id.
 export async function knowAuthor(id, username, msgId) {
   if (entities.has(String(id)) || String(id) === info.id) return;
@@ -347,71 +334,6 @@ export async function searchMembers(q) {
   const r = await client.invoke(new Api.channels.GetParticipants({ channel: inputChannel(), filter: new Api.ChannelParticipantsSearch({ q: q || '' }), offset: 0, limit: 100, hash: bigInt(0) }));
   (r.users || []).forEach(rememberEntity);
   return (r.users || []).filter((u) => !u.deleted).map((u) => ({ id: u.id.toString(), name: displayName(u), username: u.username || '' }));
-}
-
-// Usernames of the chat members { userId: username } (only those who have one). REQUEST BUDGET EXCEPTION: ceil(members / 200) requests, at most once a day when the Statistics page data is sent.
-// The people in the chat now: { usernames: { id: username }, ids: [every member id] }.
-export async function chatMembers() {
-  if (info.t !== 'channel') return { usernames: {}, ids: [] };
-  const out = {};
-  const ids = [];
-  for (let offset = 0; offset < 20000; offset += 200) {
-    const r = await client.invoke(new Api.channels.GetParticipants({ channel: inputChannel(), filter: new Api.ChannelParticipantsRecent(), offset, limit: 200, hash: bigInt(0) }));
-    for (const u of r.users || []) {
-      if (u.deleted) continue;
-      ids.push(u.id.toString());
-      if (u.username) out[u.id.toString()] = u.username;
-    }
-    if ((r.participants || []).length < 200) break;
-  }
-  return { usernames: out, ids };
-}
-
-// Who put reactions on a message: the ids of the reactors, one entry per reaction (more than one request only for a message with over 100 reactions).
-// The popup list of reactions (getReactionsList) asks only the first page and keeps names; this one is for the Statistics data on /admin.
-// `names` gets { id: name } of the people in the answer: Telegram sends them with it, also for people who have left the chat.
-export async function messageReactors(id, names = {}) {
-  const out = [];
-  let offset;
-  for (let i = 0; i < 20; i++) {
-    const r = await client.invoke(new Api.messages.GetMessageReactionsList({ peer, id, limit: 100, offset }));
-    for (const p of r.reactions || []) { const who = peerIdStr(p.peerId); if (who) out.push(who); }
-    for (const u of r.users || []) if (u?.id != null && !u.deleted) names[u.id.toString()] = displayName(u).slice(0, 80);
-    if (!r.nextOffset) break;
-    offset = r.nextOffset;
-  }
-  return out;
-}
-
-// GramJS waits out a FLOOD_WAIT shorter than this many seconds by itself and repeats the request. /admin sets 0: it waits on its own and slows down.
-export function setFloodSleep(seconds) { client.floodSleepThreshold = seconds; }
-
-// Numeric id of a user by @username, or '' when not found. REQUEST BUDGET EXCEPTION: one request when the Statistics page data is sent.
-export async function resolveUserId(username) {
-  try {
-    const r = await client.invoke(new Api.contacts.ResolveUsername({ username }));
-    return (r.users || [])[0]?.id.toString() || '';
-  } catch { return ''; }
-}
-
-// The plain emoji that custom emoji stand for: { custom emoji id: emoji }, up to 200 per request.
-export async function customEmojiAlts(ids) {
-  const docs = await client.invoke(new Api.messages.GetCustomEmojiDocuments({ documentId: ids.map((d) => bigInt(d)) }));
-  const out = {};
-  for (const d of docs || []) {
-    const a = (d.attributes || []).find((x) => x.className === 'DocumentAttributeCustomEmoji');
-    if (a && d.id) out[d.id.toString()] = a.alt || '';
-  }
-  return out;
-}
-
-// Messages by their ids as Telegram sends them, without the parsing of getMessages (see rawHistory): up to 100 per request.
-export async function rawByIds(ids) {
-  const id = ids.map((n) => new Api.InputMessageID({ id: n }));
-  const r = info.t === 'channel'
-    ? await client.invoke(new Api.channels.GetMessages({ channel: inputChannel(), id }))
-    : await client.invoke(new Api.messages.GetMessages({ id }));
-  return r.messages || [];
 }
 
 export async function getByIds(ids) {
@@ -504,6 +426,13 @@ export async function setReactions(msgId, keys) {
   return u ? u.reactions : null;
 }
 
+// REQUEST BUDGET EXCEPTION: fresh reactions of the messages on screen, one request for up to 100 of them, after the feed stops scrolling.
+// Returns [{ id, reactions }].
+export async function messagesReactions(ids) {
+  const r = await client.invoke(new Api.messages.GetMessagesReactions({ peer, id: ids.slice(0, 100) }));
+  return (r.updates || []).filter((u) => u.className === 'UpdateMessageReactions').map((u) => ({ id: u.msgId, reactions: u.reactions }));
+}
+
 export async function getReactionsList(msgId) {
   const r = await client.invoke(new Api.messages.GetMessageReactionsList({ peer, id: msgId, limit: 100 }));
   r.users.forEach(rememberEntity);
@@ -584,10 +513,83 @@ function pump() {
 // The tiny preview that comes inside a message (PhotoStrippedSize) as JPEG bytes, without a request.
 export const strippedJpg = (bytes) => strippedPhotoToJpg(bytes);
 
+// A FILE_REFERENCE_* answer: the message is asked again, its media replaces the old one and the file is downloaded once more.
+// Messages asked within 50 ms go in one request (up to 100 per request); a message asked in the last minute is not asked again.
+// An error without an answer from Telegram (the connection): the connection to the file's data center is closed, at most once per
+// data center in 10 seconds, its unfinished requests end with an error, and each file is downloaded once more over a new one.
+const refetched = new Map(); // message id -> promise of the fresh message (or null)
+let refetchList = [];
+let refetchTimer = null;
+function freshMessage(id) {
+  if (refetched.has(id)) return refetched.get(id);
+  const p = new Promise((resolve, reject) => {
+    refetchList.push({ id, resolve, reject });
+    if (!refetchTimer) refetchTimer = setTimeout(flushRefetch, 50);
+  });
+  refetched.set(id, p);
+  setTimeout(() => refetched.delete(id), 60000);
+  return p;
+}
+async function flushRefetch() {
+  refetchTimer = null;
+  const all = refetchList;
+  refetchList = [];
+  for (let i = 0; i < all.length; i += 100) {
+    const part = all.slice(i, i + 100);
+    try {
+      const got = await enqueue(() => getByIds(part.map((x) => x.id)));
+      const byId = new Map(got.map((m) => [m.id, m]));
+      part.forEach((x) => x.resolve(byId.get(x.id) || null));
+    } catch (e) {
+      part.forEach((x) => x.reject(e));
+    }
+  }
+}
+const dcResets = new Map(); // data center -> { at, done }
+function resetDc(dcId) {
+  const r = dcResets.get(dcId);
+  if (r && Date.now() - r.at < 10000) return r.done;
+  const done = (async () => {
+    const sender = await client._exportedSenderPromises.get(dcId)?.catch(() => null);
+    await client._cleanupExportedSender(dcId).catch(() => {});
+    if (!sender) return;
+    // Do not remove: GramJS leaves the requests of a closed connection waiting forever, and they hold the download queue.
+    const states = new Set([...sender._pendingState.values(), ...sender._sendQueue._queue, ...sender._sendQueue._pendingStates]);
+    sender._pendingState.clear();
+    sender._sendQueue.clear();
+    for (const st of states) {
+      st?.promise?.catch(() => {});
+      st?.reject?.(new Error('Connection closed'));
+    }
+  })();
+  dcResets.set(dcId, { at: Date.now(), done });
+  return done;
+}
+const dcOf = (media) => media?.photo?.dcId || media?.document?.dcId;
+async function download(make, m) {
+  try {
+    return await enqueue(make);
+  } catch (e) {
+    const msg = e?.errorMessage || '';
+    if (/^FILE_REFERENCE_/.test(msg) && m?.id) {
+      console.warn(`Download of message ${m.id} failed (${msg}), asking the message again:`, e);
+      const fresh = await freshMessage(m.id);
+      if (!fresh?.media) throw e;
+      m.media = fresh.media;
+      return enqueue(make);
+    }
+    const dcId = dcOf(m?.media);
+    if (msg || !dcId) throw e;
+    console.warn(`Download from data center ${dcId} failed, trying again over a new connection:`, e);
+    await resetDc(dcId);
+    return enqueue(make);
+  }
+}
+
 // The size goes by its type letter: GramJS finds progressive sizes only that way (it returns an empty file for the object).
-export const downloadPhoto = (m, size) => enqueue(() => client.downloadMedia(m, { thumb: size }));
-export const downloadFull = (m) => enqueue(() => client.downloadMedia(m, {}));
-export const downloadDocument = (doc) => enqueue(() => client.downloadMedia(new Api.MessageMediaDocument({ document: doc }), {}));
+export const downloadPhoto = (m, size) => download(() => client.downloadMedia(m, { thumb: size }), m);
+export const downloadFull = (m) => download(() => client.downloadMedia(m, {}), m);
+export const downloadDocument = (doc) => download(() => client.downloadMedia(new Api.MessageMediaDocument({ document: doc }), {}), { media: { document: doc } });
 
 // Small profile photo as a data URL, or null when there is none. Kept on the device per photo, so each is downloaded once.
 const avatars = new Map();
@@ -738,7 +740,7 @@ const isDataFile = (m, name) => m?.media?.document?.attributes?.some((a) => a.fi
 export const readSharedData = () => readDataFile(DATA_FILE);
 export const writeSharedData = (obj) => writeDataFile(DATA_FILE, obj);
 
-// Other files of the same channel (e.g. the Statistics data); each file keeps its own message number.
+// Other files of the same channel; each file keeps its own message number.
 const fileMsgIds = new Map();
 const fileCopies = new Map(); // name -> { id, edit, text }: the last downloaded copy, so an unchanged file is not downloaded again
 export function readDataFile(name) {

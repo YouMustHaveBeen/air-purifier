@@ -153,6 +153,8 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .fab i { position: absolute; top: -7px; right: -4px; background: #4fae4e; color: #fff; font: 600 12px Arial, sans-serif; font-style: normal; border-radius: 10px; padding: 2px 6px; min-width: 20px; text-align: center; }
 .fab i:empty { display: none; }
 #fab-reactions { color: #e0574f; }
+/* The unread counter: a green circle with the number, apart from the down arrow. */
+#fab-unread { background: #4fae4e; color: #fff; font: 600 15px Arial, sans-serif; }
 #fab-reactions i { background: #e0574f; }
 #fab-hm i, #fab-hr i { background: #b8c2c9; }
 #fab-hm { cursor: default; }
@@ -235,6 +237,10 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 /* Photo viewer */
 #viewer { position: fixed; inset: 0; background: rgba(0,0,0,.92); z-index: 30; display: flex; align-items: center; justify-content: center; }
 #viewer { touch-action: none; }
+#viewer .vb { position: absolute; width: 44px; height: 44px; border: 0; border-radius: 50%; background: rgba(255,255,255,.18); color: #fff; font-size: 30px; line-height: 1; display: flex; align-items: center; justify-content: center; padding: 0 0 4px; cursor: pointer; z-index: 1; }
+#viewer .vx { top: calc(12px + env(safe-area-inset-top)); right: 12px; }
+#viewer .vp { left: 12px; top: 50%; transform: translateY(-50%); }
+#viewer .vn { right: 12px; top: 50%; transform: translateY(-50%); }
 #viewer img { max-width: 100%; max-height: 100%; object-fit: contain; transform: translate(var(--tx, 0), var(--ty, 0)) scale(var(--s, 1)); user-select: none; -webkit-user-drag: none; }
 
 #toast { position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: 90vw; text-align: center; }
