@@ -1461,7 +1461,7 @@ function clearComposer() {
   setPhotoAttachment(null);
 }
 
-// After a message is sent (or an edit saved) the emoji panel closes and its button shows ☺ again.
+// Closes the emoji panel (after a message is sent or an edit saved, on Esc, on a press outside the panel and the composer); its button shows ☺ again.
 function closeEmojiPanel() {
   const panel = $('#emoji-panel');
   if (panel.hidden) return;
@@ -2073,6 +2073,10 @@ function wire() {
     if (panel.hidden && !coarse) input.focus();
     if (!panel.hidden && coarse) input.blur();
   });
+
+  // Esc, or a press anywhere outside the panel and the composer, closes the emoji panel.
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeEmojiPanel(); });
+  document.addEventListener('pointerdown', (e) => { if (!e.target.closest?.('#emoji-panel,#composer')) closeEmojiPanel(); });
 
   $('#search-btn').addEventListener('click', openSearch);
   $('#search-x').addEventListener('click', closeSearch);
