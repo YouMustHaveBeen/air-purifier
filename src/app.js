@@ -211,13 +211,14 @@ async function catchUpAfterStart() {
   if (!catchUpDone) setTimeout(catchUpAfterStart, tg.floodLeft());
 }
 
-// Opened once with the link ending in #since=2026-12-02T15:17 (the time of this device): the count of the hidden starts from then.
+// Opened once with the link ending in #since=2026-12-02T15:17 (the time of this device): the count of the hidden starts from then
+// (earlier or later than now); the new start goes to the shared file.
 function applySinceLink() {
   const m = /^#since=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})$/.exec(location.hash);
   if (!m) return;
   const sec = new Date(m[1]).getTime() / 1000;
   history.replaceState(null, '', location.pathname + location.search);
-  if (sec > 0 && sec < Date.now() / 1000) F.setStatsSince(sec);
+  if (sec > 0 && sec < Date.now() / 1000 && F.setStatsSince(sec)) shared.saveStats();
 }
 
 // A message opened by its link /#m=<id> (a right click on a found message, see the search): the app opens at that message.
@@ -308,19 +309,27 @@ function ctxFor(m) {
     // A hidden reply of a visible person is quoted as usual.
     quoteText: m.replyTo?.quote && m.replyTo.quoteText ? m.replyTo.quoteText : '',
     parentHidden: pid && F.get(pid) ? F.isHiddenUser(F.senderOf(F.get(pid))) : false,
+    // The message answered is under the mask 🔒 in the feed (and not opened in this session): the quote shows 🔒 instead of its text.
+    parentMasked: pid && F.get(pid)?.className === 'Message' ? F.isMasked(pid) && !revealed.has(pid) : false,
     reactions: withoutHidden(tg.reactionsOf(m)),
     lang: svcStrings,
     myId: tg.myId(),
     supergroup: tg.isSupergroup(),
     chatId: tg.chatId(),
     read: m.out && m.id <= outReadMax,
-    rank: F.senderOf(m) ? rankOf(F.senderOf(m)) : '',
+    rank: F.senderOf(m) ? rankOf(F.senderOf(m)) || tg.memberTagOf(m) : '',
+    // A tag of a member who is not an admin is plain gray text; an admin's title is a plaque in the name color.
+    rankPlain: !!F.senderOf(m) && !rankOf(F.senderOf(m)) && !!tg.memberTagOf(m),
     status: tg.statusOf(senderFor(m)),
+    // On my own messages: the number of their visible direct replies (the button «@ N»).
+    replies: m.out ? othersReplies(m.id).length : 0,
+    // The source of a forward who is a hidden person shows only 🗑️, as a quote of a hidden person does.
+    fwd: ((f) => (f && f.id && F.isHiddenUser(f.id) ? { hidden: true } : f))(tg.fwdInfo(m)),
   };
 }
 
 function sigOf(m, ctx) {
-  return JSON.stringify([m.editDate, m.message, ctx.reactions, ctx.parent ? ctx.parent.id : 0, ctx.parentMissing, ctx.parentHidden, ctx.quoteText, ctx.read, ctx.rank, ctx.status, tg.colorOf(ctx.senderId), ctx.nameOf(ctx.senderId), ctx.parent ? ctx.nameOf(senderFor(ctx.parent)) : '']);
+  return JSON.stringify([m.editDate, m.message, ctx.reactions, ctx.parent ? ctx.parent.id : 0, ctx.parentMissing, ctx.parentHidden, ctx.parentMasked, ctx.quoteText, ctx.read, ctx.rank, ctx.rankPlain, ctx.status, ctx.replies, tg.colorOf(ctx.senderId), ctx.nameOf(ctx.senderId), ctx.parent ? ctx.nameOf(senderFor(ctx.parent)) : '', ctx.fwd]);
 }
 
 const albumKind = (m) => { const k = mediaKind(m); return k === 'photo' || (k === 'video' && !attrOf(m, 'DocumentAttributeVideo')?.roundMessage); };
@@ -336,8 +345,8 @@ function nodeFor(m, album = null) {
   if (cached && cached.sig === sig) return cached.el;
   if (m.media?.document && mediaKind(m) === 'sticker') CE.addDocs([m.media.document]);
   const el = masked ? maskEl(m, ctx) : buildMessage(m, ctx);
-  el.querySelectorAll('.av, .rav').forEach((av) => {
-    avatarOf(av.dataset.uid, m.id).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
+  el.querySelectorAll('.av, .rav, .fav[data-uid]').forEach((av) => {
+    (av.classList.contains('fav') ? tg.avatar(av.dataset.uid) : avatarOf(av.dataset.uid, m.id)).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
   });
   for (const photo of el.querySelectorAll('.photo')) {
     const pid = Number(photo.dataset.mid || m.id);
@@ -730,14 +739,17 @@ function updateFabs() {
   setFab('#fab-day', c.day, c.day > 0);
   setFab('#fab-mine', c.mine, F.getShowMine() && c.mine > 0);
   if (recent && !$('#settings').hidden) renderRecent(); // the numbers of Recent follow the new messages while the settings are open
-  setFab('#fab-hm', c.hidden, c.hidden > 0);
+  // 🗑️: the share of the hidden people's messages in all messages of today, in whole percent.
+  setFab('#fab-hm', 0, c.hidden > 0);
+  $('#fab-hm i').textContent = c.hidden && c.day ? `${Math.round((c.hidden / c.day) * 100)}%` : '';
   setFab('#fab-hr', c.hiddenReplies, c.hiddenReplies > 0);
   setFab('#fab-reactions', c.reactions.length, c.reactions.length > 0);
   setFab('#fab-mentions', c.mentions.length, c.mentions.length > 0);
   unreadCount = c.unread.length;
   updateDownFab();
   updateUnreadFab();
-  document.title = c.unread.length ? `(${c.unread.length}) ${title()}` : title();
+  // The tab: «@N name» while there are unread replies and mentions (the number of @), else «(N) name» with the unread messages.
+  document.title = c.mentions.length ? `@${c.mentions.length} ${title()}` : c.unread.length ? `(${c.unread.length}) ${title()}` : title();
   if ('setAppBadge' in navigator) {
     (c.unread.length ? navigator.setAppBadge(c.unread.length) : navigator.clearAppBadge()).catch(() => {});
   }
@@ -818,7 +830,10 @@ function openPinlist(msgs = pinned, title = svcStrings.PinnedMessages || '', wit
     const uid = senderFor(m);
     const when = withTime ? new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : dayLabel(m.date);
     const go = clickable ? ` data-id="${m.id}"` : '';
-    return `<button class="pr"${go}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}</small>${rowContent(m, full)}</span></button>`;
+    // In the list of my messages of today (with the time): «@ N» after the time opens the window of the replies.
+    const n = withTime && !full && m.out ? othersReplies(m.id).length : 0;
+    const rpl = n ? ` <span class="rpl" data-replies="${m.id}">@ ${n}</span>` : '';
+    return `<button class="pr"${go}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}${rpl}</small>${rowContent(m, full)}</span></button>`;
   }).join('');
   box.querySelectorAll('.av').forEach((av) => {
     avatarOf(av.dataset.uid)
@@ -838,16 +853,17 @@ function openPinlist(msgs = pinned, title = svcStrings.PinnedMessages || '', wit
 
 // A window with a list of messages (from the settings or from the three leaders of Recent); a row leads to the message in the chat.
 // withNames: the line shows the author before the date.
-function openMessageList(msgs, readOnly, withNames) {
+// title: a heading above the list; onRow(id): what a row does instead of leading to the message (the window is closed first when it returns true).
+function openMessageList(msgs, readOnly, withNames, title = '', onRow = null) {
   if (!msgs.length) return;
   const sheet = $('#sheet');
   sheet.classList.add('dlg');
-  sheet.innerHTML = '<div class="from-list">' + msgs.map((m) => {
+  sheet.innerHTML = (title ? `<h4>${esc(title)}</h4>` : '') + '<div class="from-list">' + msgs.map((m) => {
     const uid = senderFor(m);
     const clock = new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
     const at = `${dayLabel(m.date)} ${clock}`;
     const when = withNames ? `${(m.out ? tg.myName() : whoName(uid)) || ''} · ${at}` : at;
-    return `<button class="pr"${readOnly ? '' : ` data-id="${m.id}"`}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}</small>${rowContent(m, true)}</span></button>`;
+    return `<button class="pr"${readOnly ? '' : ` data-id="${m.id}"`}><span class="av" data-uid="${esc(uid)}" style="background-color:${nameColor(uid)}"></span><span class="pr-t"><small>${esc(when)}</small>${listRow(m, true)}</span></button>`;
   }).join('') + `</div><div class="btns"><button data-x="x">${esc(T.cancel)}</button></div>`;
   sheet.querySelectorAll('.av').forEach((av) => { avatarOf(av.dataset.uid).then((url) => { if (url) av.style.backgroundImage = `url("${url}")`; }); });
   $('#overlay').hidden = false;
@@ -860,6 +876,7 @@ function openMessageList(msgs, readOnly, withNames) {
   };
   sheet.onclick = (e) => {
     const row = e.target.closest('.pr[data-id]');
+    if (row && onRow && !onRow(Number(row.dataset.id))) return;
     if (row) {
       close();
       $('#settings').hidden = true;
@@ -867,6 +884,27 @@ function openMessageList(msgs, readOnly, withNames) {
       jumpTo(Number(row.dataset.id));
     } else if (e.target.closest('[data-x]')) close();
   };
+}
+
+// The visible direct replies to a message, my own replies left out.
+const othersReplies = (id) => F.repliesTo(id).filter((x) => F.get(x) && !F.get(x).out);
+
+// The window of the replies to one of my messages (the button «@ N» on it). A message of the live tail has all its replies loaded;
+// one far above it (after a jump) asks Telegram for its reply thread first. On a computer a row opens the reply in a new tab
+// of the app (the link #m=<id>) and the window stays; on a phone it closes the window and goes to the reply in this feed.
+async function openReplies(id) {
+  if (id < F.state.minLoaded) {
+    try {
+      const got = await tg.getReplies(id);
+      if (got.length) { F.add(got, { timeline: false }); await ensureParents(); }
+    } catch {}
+  }
+  const list = othersReplies(id).map((x) => F.get(x));
+  openMessageList(list, false, true, T.replies, (rid) => {
+    if (coarse) return true;
+    window.open(location.pathname + location.search + '#m=' + rid, '_blank', 'noopener');
+    return false;
+  });
 }
 
 // ---------- Recent (settings): Today, Yesterday, Week ----------
@@ -1095,7 +1133,9 @@ async function pickSearchAuthor() {
   sheet.querySelector('#from-q').focus();
 }
 
-const searchRow = (m) => `<button class="sr" data-id="${m.id}"><b>${esc(m.out ? tg.myName() : whoName(senderFor(m)))}</b><small>${esc(dayLabel(m.date))} ${new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</small>${rowContent(m)}</button>`;
+// A row of a list (search, the window «Replies», Recent): a message under the mask 🔒 in the feed (and not opened in this session) shows 🔒 instead of its text and picture.
+const listRow = (m, full = false) => (F.isMaskedMessage(m) && !revealed.has(m.id) ? '<span class="rt"><span class="rtx">🔒</span></span>' : rowContent(m, full));
+const searchRow = (m) => `<button class="sr" data-id="${m.id}"><b>${esc(m.out ? tg.myName() : whoName(senderFor(m)))}</b><small>${esc(dayLabel(m.date))} ${new Date(m.date * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</small>${listRow(m)}</button>`;
 const searchVisible = (list) => list.filter((m) => !F.isHiddenUser(F.senderOf(m)) && !(F.has(m.id) && F.isHidden(m.id)));
 let searchMore = null; // { q, from, offsetId } while there may be older results
 let searchLoading = false;
@@ -1813,12 +1853,17 @@ function wire() {
     if (link) { if (openLink(link.getAttribute('href') || '')) e.preventDefault(); return; }
     const sp = t.closest('.spoiler');
     if (sp) { sp.classList.add('open'); return; }
+    // «Forwarded from»: opens the source (a post of this chat here, a channel post or a person in Telegram).
+    // Without a link (the source is not known or is hidden) the line opens the menu like the rest of the message.
+    const fwd = t.closest('.fwd[data-link]');
+    if (fwd) { const l = fwd.dataset.link; if (!openLink(l)) location.href = l; return; }
     const who = t.closest('.av, .name');
     if (who) { if (who.dataset.uid !== tg.chatId() && !tg.isChannelId(who.dataset.uid)) openProfile(who.dataset.uid, e.clientX, e.clientY); return; }
     const chip = t.closest('.chip');
     if (chip) { toggleReaction(id, chip.dataset.r); return; }
     // A tap on the free part of the reactions row shows who reacted.
     if (t.closest('.rx')) { showWhoReacted(id); return; }
+    if (t.closest('.rpl')) { openReplies(id); return; }
     const q = t.closest('.quote[data-jump]');
     if (q) { returnId = id; jumpTo(Number(q.dataset.jump)); return; }
     const ph = t.closest('.photo');
@@ -1962,6 +2007,8 @@ function wire() {
   });
   $('#pinlist').addEventListener('click', (e) => {
     e.stopPropagation();
+    const rpl = e.target.closest('.rpl');
+    if (rpl) { closePinlist(); openReplies(Number(rpl.dataset.replies)); return; }
     const r = e.target.closest('.pr');
     if (!r || !r.dataset.id) return;
     closePinlist();
@@ -2030,9 +2077,45 @@ function wire() {
     if (!coarse && !e.shiftKey) send();
     else document.execCommand('insertLineBreak');
   });
+  // A picture in the clipboard opens the same photo bar as the paperclip; text goes in as plain text.
+  const pastePhoto = async (file) => {
+    if (editId) { toast(T.photoWhileEditing); return; }
+    setPhotoAttachment(await preparePhoto(file));
+  };
   input.addEventListener('paste', (e) => {
     e.preventDefault();
+    const img = [...(e.clipboardData.files || [])].find((f) => f.type.startsWith('image/'));
+    if (img) { pastePhoto(img); return; }
     document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+  });
+  // On a Mac, Ctrl+V and Ctrl+C work as Cmd+V and Cmd+C (as in Telegram). The browser does not paste on Ctrl+V there,
+  // so the clipboard is read here (Chrome asks once for the permission). The key is found by its place, so any keyboard layout works.
+  const mac = /Mac/.test(navigator.platform || navigator.userAgent);
+  // In the search field only text is pasted.
+  const ctrlV = (field, photos) => field.addEventListener('keydown', async (e) => {
+    if (!mac || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.code !== 'KeyV') return;
+    e.preventDefault();
+    if (photos) {
+      try {
+        for (const item of await navigator.clipboard.read()) {
+          const type = item.types.find((x) => x.startsWith('image/'));
+          if (type) { const b = await item.getType(type); await pastePhoto(new File([b], 'paste', { type })); return; }
+        }
+      } catch {}
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) { field.focus(); document.execCommand('insertText', false, text); }
+    } catch {}
+  });
+  ctrlV(input, true);
+  ctrlV($('#search-input'), false);
+  document.addEventListener('keydown', (e) => {
+    if (!mac || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.code !== 'KeyC') return;
+    const text = String(getSelection() || '');
+    if (!text) return;
+    e.preventDefault();
+    navigator.clipboard?.writeText(text).catch(() => {});
   });
   $('#send').addEventListener('click', send);
   $('#reply-x').addEventListener('click', () => setReply(null));
@@ -2042,9 +2125,7 @@ function wire() {
   $('#file').addEventListener('change', async (e) => {
     const f = e.target.files[0];
     e.target.value = '';
-    if (!f) return;
-    if (editId) { toast(T.photoWhileEditing); return; }
-    setPhotoAttachment(await preparePhoto(f));
+    if (f) pastePhoto(f);
   });
 
   let panelReady = false;

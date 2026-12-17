@@ -17,7 +17,7 @@ test('the start of the count moves earlier and the share of hidden messages is c
   F.add([msg(1, at(2, 16), 7), msg(2, at(2, 17), 8), msg(3, at(3, 10), 7), msg(4, at(3, 11), 8), msg(5, at(3, 12), 9, true)]);
   assert.equal(F.hiddenShare(), null);
   assert.equal(F.setStatsSince(at(2, 15)), true);
-  assert.equal(F.setStatsSince(at(4, 0)), false); // later than the start: ignored
+  assert.equal(F.setStatsSince(at(2, 15)), false); // the same start: nothing changes
   assert.equal(F.statsSince(), at(2, 15));
   F.tally();
   assert.equal(F.totals().hm, 2);
@@ -39,4 +39,22 @@ test('a new message that only raises the day total does not ask for a save of th
   F.add([msg(6, at(3, 13), 8)]);
   assert.equal(F.tally(), false);
   assert.equal(Math.round(F.hiddenShare().hm), 33); // 2 of 6
+});
+
+test('the start moved later drops the earlier days, and the start chosen by hand later wins on every device', () => {
+  const st = (since, set, d) => ({ v: 2, since, set, n: { hm: 2, hr: 0, mt: 0, mm: 0 }, ids: { hm: [], hr: [], mt: [], mm: [] }, d });
+  F.setStats(st(at(2, 15), 0, { '2026-12-02': { t: 2, hm: 1 }, '2026-12-03': { t: 9, hm: 1 } }), true);
+  assert.equal(F.setStatsSince(at(3, 0)), true);
+  assert.equal(F.statsSince(), at(3, 0));
+  assert.equal(F.totals().hm, 1);
+  assert.equal(Math.round(F.hiddenShare().hm), 11); // 1 of 9
+  // An older copy of the shared file with the earlier start does not bring it back.
+  const merged = F.mergeStats(st(at(2, 15), 0, { '2026-12-02': { t: 2, hm: 1 }, '2026-12-03': { t: 9, hm: 1 } }));
+  assert.equal(merged.since, at(3, 0));
+  assert.equal(merged.n.hm, 1);
+  assert.equal(merged.d['2026-12-02'], undefined);
+  // Another device chose a start by hand later still: it wins here too.
+  F.setStats(st(at(2, 15), merged.set + 10, { '2026-12-02': { t: 2, hm: 1 }, '2026-12-03': { t: 9, hm: 1 } }), true);
+  assert.equal(F.statsSince(), at(2, 15));
+  assert.equal(F.totals().hm, 2);
 });

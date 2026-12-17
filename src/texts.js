@@ -15,6 +15,7 @@ export const T = {
   fabNew: 'New messages',
   unreadDivider: 'Unread messages',
   edited: 'edited',
+  forwardedFrom: 'Forwarded from',
   deleted: 'Message deleted',
   photo: 'Photo',
   video: 'Video',
@@ -69,7 +70,7 @@ export const T = {
   periodWeek: 'Week',
   avgTop: (when) => `the three authors with the most messages ${when}, who are not hidden`,
   lblHm: 'hidden messages',
-  totalTitle: (date) => `Hidden starting from ${date}`,
+  totalTitle: (date) => `Hidden from ${date}`,
   totalHm: (n, pct) => `🗑️ ${n} hidden messages${pct == null ? '' : ` (${pct}%)`}`,
   wordsTitle: 'Masked words',
   wordsHint: 'One word per line. Messages with the word, in any ending, are hidden under 🔒',
@@ -86,4 +87,5 @@ export const T = {
   logoutConfirm: 'Log out of the account on this device?',
   logoutYes: 'Log out',
   cancel: 'Cancel',
+  replies: 'Replies',
 };

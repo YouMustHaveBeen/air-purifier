@@ -343,8 +343,15 @@ export function buildMessage(m, ctx) {
   }
   h += '<div class="bubble">';
   if (!m.out) {
-    const tag = ctx.rank ? `<span class="rank" style="color:${nameColor(ctx.senderId)}">${esc(ctx.rank)}</span>` : '';
+    const tag = !ctx.rank ? '' : ctx.rankPlain ? `<span class="rank plain">${esc(ctx.rank)}</span>` : `<span class="rank" style="color:${nameColor(ctx.senderId)}">${esc(ctx.rank)}</span>`;
     h += `<div class="name-row"><div class="name" data-uid="${esc(ctx.senderId)}" style="color:${nameColor(ctx.senderId)}">${esc(ctx.nameOf(ctx.senderId))}</div>${ctx.status ? `<span class="ce est" data-ce="${esc(ctx.status)}"></span>` : ''}${tag}</div>`;
+  }
+  if (ctx.fwd?.hidden) {
+    h += `<div class="fwd">${esc(T.forwardedFrom)} 🗑️</div>`;
+  } else if (ctx.fwd) {
+    const f = ctx.fwd;
+    const c = nameColor(f.id || f.name);
+    h += `<div class="fwd${f.link ? ' go' : ''}"${f.link ? ` data-link="${esc(f.link)}"` : ''}>${esc(T.forwardedFrom)} <span class="fav"${f.id ? ` data-uid="${esc(f.id)}"` : ''} style="background-color:${c}">${esc(initial(f.name))}</span><b style="color:${c}">${esc(f.name)}</b></div>`;
   }
   if (ctx.parentId) {
     if (ctx.parentHidden) {
@@ -352,8 +359,8 @@ export function buildMessage(m, ctx) {
     } else if (ctx.parent) {
       const pn = ctx.parent.out ? ctx.myName : ctx.nameOf(ctx.parentSender);
       const svc = ctx.parent.className === 'MessageService';
-      const thumb = svc ? '' : quoteThumb(ctx.parent);
-      const line = ctx.quoteText ? ctx.quoteText.replace(/\s+/g, ' ').slice(0, 120) : svc ? serviceText(ctx.parent, { ...ctx, senderId: ctx.parentSender, parent: null })
+      const thumb = svc || ctx.parentMasked ? '' : quoteThumb(ctx.parent);
+      const line = ctx.parentMasked ? '🔒' : ctx.quoteText ? ctx.quoteText.replace(/\s+/g, ' ').slice(0, 120) : svc ? serviceText(ctx.parent, { ...ctx, senderId: ctx.parentSender, parent: null })
         : thumb && mediaKind(ctx.parent) === 'photo' ? (ctx.parent.message || '').replace(/\s+/g, ' ').slice(0, 120) || T.photo
         : snippet(ctx.parent);
       h += `<div class="quote${thumb ? ' has-thumb' : ''}" data-jump="${ctx.parentId}">${thumb ? `<img class="qthumb" src="${thumb}" alt="">` : ''}<div class="qt"><b>${esc(pn)}</b><span>${esc(line)}</span></div></div>`;
@@ -385,7 +392,7 @@ export function buildMessage(m, ctx) {
     const icon = { video: '▶', voice: '🎤', file: '📄' }[kind];
     h += `<div class="doc" data-kind="${kind}"><span class="doc-ic">${icon}</span><span class="doc-t"><b>${esc(label)}</b><small>${esc(T.tapToLoad)}</small></span></div>`;
   }
-  const meta = `<span class="meta">${m.editDate && !m.editHide ? esc(T.edited) + ' ' : ''}${time(m.date)}${m.out ? `<span class="ck${ctx.read ? ' rd' : ''}">${ctx.read ? '✓✓' : '✓'}</span>` : ''}</span>`;
+  const meta = `<span class="meta">${ctx.replies ? `<button class="rpl" data-replies="${m.id}">@ ${ctx.replies}</button>` : ''}${m.editDate && !m.editHide ? esc(T.edited) + ' ' : ''}${time(m.date)}${m.out ? `<span class="ck${ctx.read ? ' rd' : ''}">${ctx.read ? '✓✓' : '✓'}</span>` : ''}</span>`;
   h += `<div class="text">${renderText(m.message, m.entities)}${meta}</div>`;
   h += reactionsRow(ctx);
   h += '</div>';

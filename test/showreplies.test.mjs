@@ -71,6 +71,14 @@ test('the people from the list are not put under a mask', () => {
   assert.equal(F.isMasked(7), true);
   F.setShowUsers(['6']);
   assert.equal(F.isMasked(7), false);
+  // A search result that is not in the cache is looked at by its own text (and the same list).
+  F.setMaskWords(['слон']);
+  assert.equal(F.isMaskedMessage(msg(901, 8, 0, 'видел слонов вчера')), true);
+  assert.equal(F.isMaskedMessage(msg(902, 8, 0, 'видел кота')), false);
+  assert.equal(F.isMaskedMessage({ ...msg(903, 8, 0, 'слон'), out: true }), false);
+  assert.equal(F.isMaskedMessage(msg(904, 6, 0, 'слон')), false); // 6 is on the «show replies» list
+  F.setMaskWords([]);
+  F.setShowUsers([]);
 });
 
 test('Recent top authors do not count the linked channel posts (forwarded in), but count a person writing as his own channel', () => {

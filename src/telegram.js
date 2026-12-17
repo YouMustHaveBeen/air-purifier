@@ -156,6 +156,9 @@ function remember(msgs) {
   for (const m of msgs) {
     if (!m) continue;
     rememberEntity(m.sender);
+    // The source of a forwarded message (a person or a channel), for the line «Forwarded from».
+    rememberEntity(m.forward?.sender);
+    rememberEntity(m.forward?.chat);
     const ae = m.actionEntities;
     if (Array.isArray(ae)) ae.forEach(rememberEntity);
   }
@@ -285,6 +288,13 @@ export async function getPinned(offsetId = 0) {
   return { list: list.filter((m) => m.className === 'Message').sort((a, b) => b.id - a.id), total: r.total ?? list.length, full: list.length === 100, lastId: list.length ? Math.min(...list.map((m) => m.id)) : 0 };
 }
 
+// The latest 100 messages of the reply thread of a message (its replies and the replies to them).
+export async function getReplies(msgId) {
+  const r = await client.getMessages(peer, { replyTo: msgId, limit: 100 });
+  remember(r);
+  return [...r].filter(Boolean);
+}
+
 // Messages newer than offsetId, oldest first.
 export async function getNewer({ offsetId, limit = 50 }) {
   const r = await client.getMessages(peer, { limit, offsetId, reverse: true });
@@ -376,6 +386,9 @@ export function reactionKey(r) {
   if (r.className === 'ReactionCustomEmoji') return 'c:' + r.documentId.toString();
   return 'p';
 }
+
+// The member tag of the author that a supergroup message carries (Telegram keeps it current), or ''.
+export const memberTagOf = (m) => m?.fromRank || '';
 
 // Reactions summary of a message as plain data: [{ key, count, mine, order }].
 export function reactionsOf(m) {
@@ -821,6 +834,26 @@ export async function saveMessages(ids) {
 
 export async function deleteMessages(ids) {
   await client.deleteMessages(peer, ids, { revoke: true });
+}
+
+// Where a forwarded message comes from: { id, name, link } or null. A post the linked channel forwards here by itself
+// gets no line, as in Telegram. link opens the source in Telegram: the channel post, or the person.
+export function fwdInfo(m) {
+  const f = m?.fwdFrom;
+  if (!f) return null;
+  const id = peerIdStr(f.fromId);
+  // An automatic forward of the linked channel: Telegram marks it with the channel as the place it was saved from.
+  if (id && f.savedFromPeer && m.fromId && peerIdStr(m.fromId) === id && peerIdStr(f.savedFromPeer) === id) return null;
+  const name = (id && nameOf(id)) || f.fromName || '';
+  let link = '';
+  if (id && f.fromId.className === 'PeerChannel') {
+    const u = usernameOf(id);
+    link = u ? `https://t.me/${u}${f.channelPost ? '/' + f.channelPost : ''}` : f.channelPost ? `https://t.me/c/${id}/${f.channelPost}` : '';
+  } else if (id) {
+    const u = usernameOf(id);
+    link = u ? `https://t.me/${u}` : `tg://user?id=${id}`;
+  }
+  return { id, name, link };
 }
 
 export const usernameOf = (id) => {
