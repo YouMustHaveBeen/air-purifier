@@ -53,6 +53,8 @@ button { font: inherit; cursor: pointer; border: 0; background: none; color: inh
 .pr-t { min-width: 0; display: flex; flex-direction: column; }
 .pr-t small { color: #8a979f; font-size: 12.5px; }
 .pr-t span { color: #222; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* «@ N» after the time in the list of my messages: the size and color of the time. */
+.pr-t small .rpl { color: inherit; font-size: inherit; overflow: visible; }
 #pinlist.full .pr { align-items: flex-start; }
 #pinlist.static .pr { cursor: default; }
 #pinlist.full .pr-t span { white-space: pre-wrap; overflow: visible; overflow-wrap: anywhere; }
@@ -250,7 +252,7 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .set { flex: 1; overflow-y: auto; }
 .sec { background: #fff; margin: 12px 0; padding: 12px 16px; }
 .sec, .sec * { line-height: calc(1.2em + 1pt); } /* each element from its own font */
-/* The number rows of «Hidden starting from» and «Recent» have the same height, whatever the emoji font adds to a line. */
+/* The number rows of «Hidden from» and «Recent» have the same height, whatever the emoji font adds to a line. */
 .sec { --row: 1.5em; }
 .sec #total-hm, .sec .avg, .sec .avg * { line-height: var(--row); }
 .sec #total-hm, .sec .avg { height: var(--row); }
@@ -284,6 +286,8 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .ck { margin-left: 3px; color: #4fae4e; letter-spacing: -3px; font-size: 12px; }
 .ck.rd { letter-spacing: -4px; padding-right: 3px; }
 .out .meta { color: #5fa85a; }
+/* «@ N» on my message with replies (in the feed and in the list of my messages of today): opens the window of the replies. */
+.rpl { background: none; border: 0; padding: 0; margin-right: 8px; font: inherit; font-weight: 600; color: inherit; cursor: pointer; }
 
 /* Search */
 #search-input { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 8px 12px; border: 0; border-radius: 18px; outline: none; }
@@ -303,6 +307,11 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 
 /* Name with a group title (admin, owner or a custom title) on the right */
 .name-row { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; }
+/* «Forwarded from» with a small avatar and the name of the source in its name color; a tap opens the source in Telegram. */
+.fwd { display: flex; align-items: center; gap: 4px; font-size: 13px; color: #707579; margin-bottom: 3px; min-width: 0; }
+.fwd.go { cursor: pointer; }
+.fwd b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fav { flex: none; width: 16px; height: 16px; border-radius: 50%; background-size: cover; background-position: center; color: #fff; font-size: 9px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
 .name-row .name { margin-bottom: 0; flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* The emoji status stands right after the name; the admin title keeps the right end of the row. */
 .name-row .rank { margin-left: auto; }
@@ -330,6 +339,9 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .av { width: 40px; height: 40px; font-size: 17px; }
 .rank { padding: 1px 8px; border-radius: 10px; font-size: 12px; position: relative; }
 .rank::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: currentColor; opacity: .14; }
+/* A member tag (not an admin): plain gray text, no plaque. */
+.rank.plain { padding: 0; color: #8a979f; }
+.rank.plain::before { display: none; }
 
 /* Bubbles use the column width as on a phone, so own messages sit under the others, not off to the side. */
 .msg.in .bubble { max-width: calc(100% - 90px); }
@@ -363,6 +375,7 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
   #pinlist h4 { font-size: 20px; }
   .pr-t small { font-size: 16.5px; }
   .pr-t span { font-size: 18.5px; }
+  .pr-t small .rpl { font-size: inherit; }
   .pin-t { font-size: 18px; }
   #hdr-date { font-size: 17.5px; }
   .pill { font-size: 16.5px; }
@@ -375,6 +388,8 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
   .meta { font-size: 15.5px; }
   pre, code { font-size: 18px; }
   .quote { font-size: 17.5px; }
+  .fwd { font-size: 17.5px; }
+  .fav { width: 21px; height: 21px; font-size: 12px; }
   .quote b { font-size: 16.5px; }
   .doc-t { font-size: 18.5px; }
   .chip { font-size: 18px; }

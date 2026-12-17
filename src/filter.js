@@ -10,7 +10,8 @@ let rawMemo = new Map(); // id -> hidden, not counting the people whose replies 
 // AI verdicts per message id: 1 = it answers a hidden person's message, 0 = it does not. Shared between devices.
 const aiVerdicts = new Map(Object.entries(store.get('aiVerdicts', {}) || {}).map(([k, v]) => [Number(k), v]));
 const AI_KEEP = 1500;
-const clearMemo = () => { memo.clear(); rawMemo.clear(); wordMemo.clear(); };
+let childMemo = null; // reply parent id -> ids of its direct replies in the cache, built on first use
+const clearMemo = () => { memo.clear(); rawMemo.clear(); wordMemo.clear(); childMemo = null; };
 let hiddenIds = new Set((store.get('hidden', []) || []).map((h) => h.id).filter(Boolean));
 // People whose replies stay visible even when they answer a hidden person, and whether the whole reply chain below a hidden message is hidden
 // (on: the whole chain; off, the default: only the direct replies to a hidden person's message), and whether replies to a hidden person
@@ -195,6 +196,14 @@ export function isMasked(id) {
   if (m && showIds.has(who(m))) return false; // the people of the «show replies» list are not masked
   return (isWordMasked(id) || (aiEnabled() && aiVerdicts.get(id) === 1 && !!m?.message)) && !isHidden(id);
 }
+// The same for a message that may not be in the cache (a search result found by Telegram); one in the cache is looked up as above.
+export function isMaskedMessage(m) {
+  if (!m || m.className !== 'Message') return false;
+  if (cache.has(m.id)) return isMasked(m.id);
+  if (showIds.has(who(m))) return false;
+  if (wordStems.length && !m.out && m.message && hasMaskWord(m.message)) return true;
+  return aiEnabled() && aiVerdicts.get(m.id) === 1 && !!m.message;
+}
 
 // Words that put a message under the mask: a word of the text starts with the word's stem, so every ending matches.
 // The list lives only in the shared file and the device store.
@@ -205,6 +214,8 @@ const stemOf = (w) => { const s = w.toLowerCase(); return s.length >= 4 ? s.repl
 const cleanWords = (list) => [...new Set((list || []).map((w) => String(w).trim().toLowerCase()).filter(Boolean))];
 const setStems = () => { wordStems = maskWords.map(stemOf); wordMemo.clear(); };
 setStems();
+// A word of the text starts with the stem of a mask word.
+const hasMaskWord = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).some((w) => wordStems.some((s) => w.startsWith(s)));
 export const getMaskWords = () => maskWords;
 export function setMaskWords(list) {
   maskWords = cleanWords(list);
@@ -218,7 +229,7 @@ function isWordMasked(id) {
   if (!m || m.out || m.className !== 'Message' || !m.message || showIds.has(who(m))) return false;
   let r = wordMemo.get(id);
   if (r === undefined) {
-    r = m.message.toLowerCase().split(/[^\p{L}\p{N}]+/u).some((w) => wordStems.some((s) => w.startsWith(s)));
+    r = hasMaskWord(m.message);
     wordMemo.set(id, r);
   }
   return r;
@@ -289,6 +300,20 @@ export function shownIds() {
   return [...cache.keys()].filter(inView).sort((a, b) => a - b).filter((id) => !isHidden(id));
 }
 
+// The direct replies to a message (its quote is that message) that the feed would show: hidden ones left out; oldest first.
+export function repliesTo(id) {
+  if (!childMemo) {
+    childMemo = new Map();
+    for (const m of cache.values()) {
+      const p = parentId(m);
+      if (!p) continue;
+      if (!childMemo.has(p)) childMemo.set(p, []);
+      childMemo.get(p).push(m.id);
+    }
+  }
+  return (childMemo.get(id) || []).filter((x) => !isHidden(x)).sort((a, b) => a - b);
+}
+
 // A mention or a reply to one of my messages, as Telegram counts it under "@".
 export function isMention(m) {
   if (m.out) return false;
@@ -318,7 +343,7 @@ export const hasServerUnreadReactions = () => unreadReactions.size > 0;
 // The ids that are counted are kept (last 5000 per kind) so the same message is not counted twice, on this device or another.
 const KINDS = ['hm', 'hr', 'mt', 'mm'];
 // d: the same counts per local day ('YYYY-MM-DD'), for the periods of "Recent" (the AI decisions are kept only for the latest messages, so the days are counted once).
-const emptyStats = () => ({ v: 2, since: 0, n: { hm: 0, hr: 0, mt: 0, mm: 0 }, ids: { hm: [], hr: [], mt: [], mm: [] }, d: {} });
+const emptyStats = () => ({ v: 2, since: 0, set: 0, n: { hm: 0, hr: 0, mt: 0, mm: 0 }, ids: { hm: [], hr: [], mt: [], mm: [] }, d: {} });
 const dayKeyOf = (sec) => { const t = new Date(sec * 1000); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
 const maxTotals = (to, from) => { for (const [day, row] of Object.entries(from.d)) if (row.t && row.t > (to.d[day]?.t || 0)) (to.d[day] || (to.d[day] = {})).t = row.t; };
 const addDay = (d, day, k) => { const row = d[day] || (d[day] = {}); row[k] = (row[k] || 0) + 1; };
@@ -326,10 +351,27 @@ const normStats = (x) => {
   const r = emptyStats();
   if (!x || x.v !== 2) return r;
   r.since = x.since || 0;
+  r.set = x.set || 0;
   for (const k of KINDS) { r.n[k] = x.n?.[k] || 0; r.ids[k] = [...(x.ids?.[k] || [])]; }
   for (const [day, row] of Object.entries(x.d || {})) r.d[day] = { ...row };
   return r;
 };
+// set: when the start of the count was last chosen by hand (the #since= link), in seconds; 0 when it never was.
+// Days before the start are dropped, and what they counted leaves the totals.
+function trimStats(st) {
+  const first = dayKeyOf(st.since);
+  for (const [day, row] of Object.entries(st.d)) {
+    if (day >= first) continue;
+    for (const k of KINDS) st.n[k] = Math.max(0, st.n[k] - (row[k] || 0));
+    delete st.d[day];
+  }
+}
+// The start of two copies: the one chosen by hand later wins; with none chosen by hand (or both at the same time), the earlier start.
+function joinSince(to, from) {
+  if ((from.set || 0) > (to.set || 0)) { to.since = from.since; to.set = from.set; }
+  else if ((from.set || 0) === (to.set || 0) && from.since && (!to.since || from.since < to.since)) to.since = from.since;
+  if (to.since) trimStats(to);
+}
 let stats = normStats(store.get('stats2', null));
 let pendingStats = { hm: [], hr: [], mt: [], mm: [] }; // counted here, not saved to the shared file yet
 const pendingDay = new Map(); // counted id -> its day
@@ -382,13 +424,20 @@ export function tally() {
   return changed;
 }
 
-// The start of the count can be moved earlier (once, from the link with #since=): the history from that time is loaded and counted again.
+// The start of the count is chosen by hand with the link #since=. Earlier: the history from that time is loaded and counted again.
+// Later: the days before it are dropped from the totals. Either way the choice goes to the other devices with the shared file.
 export function setStatsSince(sec) {
-  if (!sec || (stats.since && sec >= stats.since)) return false;
+  if (!sec || sec === stats.since) return false;
+  const earlier = !stats.since || sec < stats.since;
   stats.since = sec;
+  stats.set = Math.floor(Date.now() / 1000);
+  if (earlier) {
+    store.set('statsUpTo2', 0);
+    store.set('statsBackfill', true);
+  } else {
+    trimStats(stats);
+  }
   store.set('stats2', stats);
-  store.set('statsUpTo2', 0);
-  store.set('statsBackfill', true);
   return true;
 }
 
@@ -409,8 +458,8 @@ export function mergeStats(remote) {
     for (const id of pendingStats[k]) if (!have.has(id)) { have.add(id); r.ids[k].push(id); r.n[k]++; if (pendingDay.has(id)) addDay(r.d, pendingDay.get(id), k); }
     r.ids[k] = r.ids[k].slice(-STATS_KEEP);
   }
-  if (!r.since || (stats.since && stats.since < r.since)) r.since = stats.since;
   maxTotals(r, stats);
+  joinSince(r, stats);
   return r;
 }
 
@@ -422,8 +471,8 @@ export function setStats(remote, saved) {
     const have = new Set(base.ids[k]);
     for (const id of pendingStats[k]) if (!have.has(id)) { base.ids[k].push(id); base.n[k]++; if (pendingDay.has(id)) addDay(base.d, pendingDay.get(id), k); }
   }
-  if (!base.since || (stats.since && stats.since < base.since)) base.since = stats.since;
   maxTotals(base, stats);
+  joinSince(base, stats);
   // Another device moved the start earlier: the history from there is loaded here too.
   if (stats.since && base.since < stats.since) { store.set('statsUpTo2', 0); store.set('statsBackfill', true); }
   stats = base;
