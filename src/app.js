@@ -1501,6 +1501,79 @@ function clearComposer() {
   setPhotoAttachment(null);
 }
 
+// «Vibrate every 10 minutes in the app» (Settings, phone only, this device): three short buzzes after every 10 minutes the app is on the screen.
+// The time counts only while the app is seen; back within 2 minutes it goes on, after a longer break it starts from zero.
+function wireVibration() {
+  if (!coarse || !('vibrate' in navigator)) return;
+  const STEP = 10 * 60 * 1000;
+  const BREAK = 2 * 60 * 1000;
+  let acc = 0; // time seen before the last break
+  let since = document.hidden ? 0 : Date.now(); // when the app was last seen again
+  let hiddenAt = 0;
+  let buzzed = 0; // buzzes in this stay
+  document.addEventListener('visibilitychange', () => {
+    const now = Date.now();
+    if (document.hidden) {
+      if (since) acc += now - since;
+      since = 0;
+      hiddenAt = now;
+    } else {
+      if (hiddenAt && now - hiddenAt > BREAK) { acc = 0; buzzed = 0; }
+      since = now;
+    }
+  });
+  setInterval(() => {
+    if (!since) return;
+    const n = Math.floor((acc + Date.now() - since) / STEP);
+    if (n <= buzzed) return;
+    buzzed = n; // counted while the setting is off too, so turning it on does not buzz at once
+    if (store.get('vibe', false)) navigator.vibrate([200, 150, 200, 150, 200]);
+  }, 15000);
+}
+
+// The Back button (Android, or the browser's) closes what is open, the top one first, instead of leaving the app:
+// a full-screen video, the photo viewer, a menu or a window, the emoji panel, the pinned list, Settings, Select, the search,
+// then the edit, the reply and the photo over the composer. Each open one has its own extra step in the history, added when it opens
+// (right after the tap that opens it: Chrome skips steps added without a tap); Back takes the top step and closes the top one.
+// One closed another way (×, a press outside, Esc) takes its step back. A message opened by its link (#m=) changes only the hash and closes nothing.
+function wireBackButton() {
+  const shown = (sel) => !$(sel).hidden;
+  const layers = [
+    [() => !!document.fullscreenElement, () => document.exitFullscreen?.().catch(() => {})],
+    [() => shown('#viewer'), closeViewer],
+    [() => shown('#sheet') || shown('#menu'), closeFloating],
+    [() => shown('#emoji-panel'), closeEmojiPanel],
+    [() => shown('#pinlist'), closePinlist],
+    [() => shown('#settings'), () => $('#back').click()],
+    [() => selecting, endSelect],
+    [() => shown('#search-input'), closeSearch],
+    [() => shown('#edit-bar'), () => $('#edit-x').click()],
+    [() => shown('#reply-bar'), () => $('#reply-x').click()],
+    [() => shown('#photo-bar'), () => $('#photo-x').click()],
+  ];
+  const openCount = () => layers.filter(([open]) => open()).length;
+  let steps = 0; // the extra steps of ours in the history
+  let taking = 0; // steps being taken back by us: their popstate is not a press of Back
+  const sync = () => {
+    const n = openCount();
+    while (steps < n) { history.pushState({ back: 1 }, ''); steps++; }
+    if (steps > n) { taking++; history.go(n - steps); steps = n; }
+  };
+  addEventListener('popstate', () => {
+    if (/^#m=\d+$/.test(location.hash)) return;
+    if (taking) { taking--; return; }
+    if (steps) steps--;
+    const top = layers.find(([open]) => open());
+    // The close is seen by the watcher below (a full-screen video closes later, by its own event), which keeps the steps right.
+    if (top) top[1]();
+  });
+  const watch = new MutationObserver(() => sync());
+  for (const sel of ['#viewer', '#sheet', '#menu', '#emoji-panel', '#pinlist', '#settings', '#selbar', '#search-input', '#edit-bar', '#reply-bar', '#photo-bar']) {
+    watch.observe($(sel), { attributes: true, attributeFilter: ['hidden'] });
+  }
+  document.addEventListener('fullscreenchange', sync);
+}
+
 // Closes the emoji panel (after a message is sent or an edit saved, on Esc, on a press outside the panel and the composer); its button shows ☺ again.
 function closeEmojiPanel() {
   const panel = $('#emoji-panel');
@@ -2158,6 +2231,9 @@ function wire() {
   // Esc, or a press anywhere outside the panel and the composer, closes the emoji panel.
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeEmojiPanel(); });
   document.addEventListener('pointerdown', (e) => { if (!e.target.closest?.('#emoji-panel,#composer')) closeEmojiPanel(); });
+
+  wireBackButton();
+  wireVibration();
 
   $('#search-btn').addEventListener('click', openSearch);
   $('#search-x').addEventListener('click', closeSearch);
