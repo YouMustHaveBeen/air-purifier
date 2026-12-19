@@ -79,6 +79,7 @@ export const T = {
   showTitle: 'Show replies from',
   showHint: 'Replies from these people stay visible even when they answer a hidden person',
   mineLabel: 'Show my messages counter',
+  vibeLabel: 'Vibrate every 10 minutes in the app',
   repliesLabel: 'Hide replies',
   chainsLabel: 'Hide reply chains',
   found: 'found: ',

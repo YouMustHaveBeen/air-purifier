@@ -24,6 +24,7 @@ function wire() {
   $('#show-hint').innerHTML = `${esc(T.hiddenHint)}<br>${esc(T.showHint)}`;
   $('#show-save').textContent = T.save;
   $('#mine-label').textContent = T.mineLabel;
+  $('#vibe-label').textContent = T.vibeLabel;
   $('#replies-label').textContent = T.repliesLabel;
   $('#chains-label').textContent = T.chainsLabel;
   $('#logout').textContent = T.logout;
@@ -110,6 +111,9 @@ function wire() {
     if (onChanged) await onChanged();
   });
 
+  // Only on a phone that can vibrate; kept on this device only.
+  $('#vibe-on').addEventListener('change', (e) => store.set('vibe', e.target.checked));
+
   $('#mine-on').addEventListener('change', (e) => {
     shared.setMineCounter(e.target.checked);
     if (onChanged) onChanged();
@@ -157,6 +161,8 @@ export function openSettings(changed) {
   $('#show-input').value = (store.get('show', []) || []).map((h) => '@' + h.u).join('\n');
   $('#show-result').innerHTML = '';
   $('#mine-on').checked = F.getShowMine();
+  $('#vibe-row').hidden = !(matchMedia('(pointer: coarse)').matches && 'vibrate' in navigator);
+  $('#vibe-on').checked = !!store.get('vibe', false);
   $('#replies-on').checked = F.getHideReplies();
   $('#chains-on').checked = F.getHideChains();
   $('#chains-on').disabled = !F.getHideReplies();
