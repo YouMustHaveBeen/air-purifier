@@ -1029,17 +1029,27 @@ function closePinlist() {
 // After a jump the message is kept at the top while what is around it loads (older messages, photos, link previews, stickers, reactions):
 // every change of the feed's size puts it back. The hold has no time limit (a phone may load for long, and iPhone browsers do not keep the
 // scroll place themselves); the first touch of the feed by hand (wheel, touch, keys, mouse) ends it.
+// After the chat opens at its end, the feed is held at the very bottom the same way, while reactions, quotes and avatars are drawn
+// under the last message, so it is shown whole.
 let hold = null;
 const feedSize = new ResizeObserver(() => {
   if (!hold) return;
-  nodes.get(hold.id)?.el?.scrollIntoView({ block: 'start' });
+  if (hold.bottom) scrollToBottom();
+  else nodes.get(hold.id)?.el?.scrollIntoView({ block: 'start' });
 });
 function holdAt(id) {
   hold = { id };
   feedSize.observe(msgsEl);
 }
+function holdBottom() {
+  hold = { bottom: true };
+  feedSize.observe(msgsEl);
+  feedSize.observe(list);
+}
 const letGo = () => { hold = null; };
 for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown']) addEventListener(ev, letGo, { passive: true, capture: true });
+// The bottom hold ends when the page is hidden, so the return to the page can show the unread divider (`showReturnUnread`).
+document.addEventListener('visibilitychange', () => { if (document.hidden && hold?.bottom) letGo(); });
 
 async function jumpTo(id) {
   const v = F.state.view;
@@ -2333,7 +2343,7 @@ export async function startChat(found, readState = null) {
   render();
   const el = msgsEl.querySelector('.divider');
   if (el) el.scrollIntoView({ block: 'start' });
-  else scrollToBottom();
+  else { scrollToBottom(); holdBottom(); }
   updateFabs();
   wireMessageLinks();
   tg.onUpdate(handleUpdate);

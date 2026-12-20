@@ -341,7 +341,11 @@ export function buildMessage(m, ctx) {
     const letter = [...(ctx.nameOf(ctx.senderId) || '?').trim()][0] || '?';
     h += `<div class="av" data-uid="${esc(ctx.senderId)}" style="background-color:${nameColor(ctx.senderId)}">${esc(letter.toUpperCase())}</div>`;
   }
-  h += '<div class="bubble">';
+  // A reply with a photo or an album is as wide as the photo, as in Telegram: the photo fills the bubble edge to edge, a long quote is cut.
+  const wideKind = ctx.parentId && (ctx.album ? 'album' : mediaKind(m) === 'photo' ? 'photo' : '');
+  const wideSize = wideKind === 'photo' ? feedPhotoSize(m.media.photo) : null;
+  const wideR = wideSize ? (wideSize.w / wideSize.h).toFixed(4) : '1.3333';
+  h += wideKind ? `<div class="bubble wide w-${wideKind}" style="--r:${wideR}">` : '<div class="bubble">';
   if (!m.out) {
     const tag = !ctx.rank ? '' : ctx.rankPlain ? `<span class="rank plain">${esc(ctx.rank)}</span>` : `<span class="rank" style="color:${nameColor(ctx.senderId)}">${esc(ctx.rank)}</span>`;
     h += `<div class="name-row"><div class="name" data-uid="${esc(ctx.senderId)}" style="color:${nameColor(ctx.senderId)}">${esc(ctx.nameOf(ctx.senderId))}</div>${ctx.status ? `<span class="ce est" data-ce="${esc(ctx.status)}"></span>` : ''}${tag}</div>`;
