@@ -108,6 +108,11 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 .album { width: min(320px, 72vw); margin: 2px -3px 4px; display: flex; flex-direction: column; gap: 2px; border-radius: 8px; overflow: hidden; }
 .album .arow { display: flex; gap: 2px; }
 .bubble:has(.album) { width: calc(min(320px, 72vw) + 12px); }
+/* A reply with a photo or an album: the bubble is as wide as the photo (up to the widest bubble), the photo fills it edge to edge. */
+.bubble.w-photo { width: max(240px, calc(var(--r) * 420px)); }
+.bubble.w-album { width: 100%; }
+.bubble.wide > .photo, .bubble.wide > .album { width: auto; max-height: none; margin: 4px -9px 4px; border-radius: 0; }
+.bubble.wide > .photo { width: calc(100% + 18px); max-height: 420px; }
 .album .arow > div { flex: 1; min-width: 0; width: auto; max-height: none; height: 100%; margin: 0; border-radius: 0; aspect-ratio: auto; }
 .album .doc.vid img { width: 100%; height: 100%; object-fit: cover; }
 .album .arow video { width: 100%; height: 100%; object-fit: contain; background: #000; }
