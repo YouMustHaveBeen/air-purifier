@@ -136,7 +136,7 @@ function quoteThumb(m) {
 }
 
 // The small blurred picture Telegram sends with a video (no extra request).
-function videoThumb(m) {
+export function videoThumb(m) {
   const d = m.media?.document;
   const st = d?.thumbs?.find((x) => x.className === 'PhotoStrippedSize');
   if (!st) return '';
@@ -155,8 +155,8 @@ const clock = (sec) => {
 
 // The line of a message in the lists (search, pinned, my messages, the windows of the counters): a small picture before the text for a photo,
 // a video, a file with a preview or a link with a picture (taken from the message itself, no request), and the text of the message.
-// The words Photo / Video are shown only when there is no picture.
-function rowThumb(m) {
+// The word Video is shown only when there is no picture and no text; the word Photo never.
+export function rowThumb(m) {
   const md = m.media;
   const holder = md?.photo || md?.document || (md?.className === 'MessageMediaWebPage' ? md.webpage?.photo : null);
   const sizes = holder?.sizes || holder?.thumbs || [];
@@ -176,7 +176,7 @@ export function rowContent(m, full = false) {
   let text;
   if (kind === 'file') text = `📄 ${fileName(m)}${body ? ', ' + body : ''}`; // a file always keeps its name
   else if (thumb) text = body;
-  // Without a picture the words Photo / Video stay only when the message has no text of its own.
+  // Without a picture the word Video (never Photo) stays only when the message has no text of its own.
   else text = m.message && (!kind || kind === 'photo' || kind === 'video') ? body : full && m.message ? m.message : snippet(m);
   const round = kind === 'video' && attr(m.media.document, 'DocumentAttributeVideo')?.roundMessage;
   return `<span class="rt">${thumb ? `<img class="rthumb${round ? ' round' : ''}" src="${thumb}" alt="">` : ''}<span class="rtx">${esc(text)}</span></span>`;
@@ -193,6 +193,8 @@ export function snippet(m) {
   const text = (m.message || '').replace(/\s+/g, ' ').slice(0, 120);
   if (kind === 'poll') return `${T.poll}: ${pollQuestion(m)}`;
   if (kind === 'file') return `📄 ${fileName(m)}${text ? ', ' + text : ''}`;
+  // A photo is never named by the word Photo: only its text (a picture stands beside it where there is room).
+  if (kind === 'photo') return text;
   if (kind) return text ? `${mediaLabel(kind)}, ${text}` : mediaLabel(kind);
   return text;
 }
@@ -365,7 +367,7 @@ export function buildMessage(m, ctx) {
       const svc = ctx.parent.className === 'MessageService';
       const thumb = svc || ctx.parentMasked ? '' : quoteThumb(ctx.parent);
       const line = ctx.parentMasked ? '🔒' : ctx.quoteText ? ctx.quoteText.replace(/\s+/g, ' ').slice(0, 120) : svc ? serviceText(ctx.parent, { ...ctx, senderId: ctx.parentSender, parent: null })
-        : thumb && mediaKind(ctx.parent) === 'photo' ? (ctx.parent.message || '').replace(/\s+/g, ' ').slice(0, 120) || T.photo
+        : thumb && mediaKind(ctx.parent) === 'photo' ? (ctx.parent.message || '').replace(/\s+/g, ' ').slice(0, 120)
         : snippet(ctx.parent);
       h += `<div class="quote${thumb ? ' has-thumb' : ''}" data-jump="${ctx.parentId}">${thumb ? `<img class="qthumb" src="${thumb}" alt="">` : ''}<div class="qt"><b>${esc(pn)}</b><span>${esc(line)}</span></div></div>`;
     } else if (ctx.parentMissing) {

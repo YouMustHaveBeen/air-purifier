@@ -5,7 +5,7 @@ import { CHAT_TITLE, MAX_MY_REACTIONS } from './config.js';
 import * as tg from './telegram.js';
 import * as F from './filter.js';
 import * as CE from './customEmoji.js';
-import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, initial, nameColor, reactionIcon, rowContent, setColorSource, snippet } from './render.js';
+import { buildMessage, dayKey, dayLabel, esc, feedPhotoSize, fileName, mediaKind, initial, nameColor, reactionIcon, rowContent, rowThumb, setColorSource, snippet, videoThumb } from './render.js';
 import { createEmojiPanel, vis as emojiVis } from './emojiPanel.js';
 import { openSettings } from './settings.js';
 import * as shared from './shared.js';
@@ -506,21 +506,28 @@ const mediaObserver = new IntersectionObserver((entries) => {
 }, { root: list, rootMargin: '400px' });
 
 let resetZoom = () => {};
-// The photos of the album the viewer shows (ids), to go to the next and previous one (arrows, swipe); empty for a single photo.
+// The photos and videos of an album bubble, in their order (ids), for the viewer.
+const albumOf = (msgEl) => [...msgEl.querySelectorAll('.album [data-mid]')].map((x) => Number(x.dataset.mid));
+// The photos and videos of the album the viewer shows (ids), to go to the next and previous one (arrows, swipe); empty for a single one.
 let viewerAlbum = [];
 async function openPhoto(id, album = []) {
   viewerAlbum = album;
   const m = F.get(id);
   viewerId = id;
+  // Each opening has its own number: a load that ends after another opening (even of the same message) is dropped.
+  const seq = ++viewerSeq;
   const v = $('#viewer');
   resetZoom();
   v.innerHTML = '';
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
   v.hidden = false;
+  v.dataset.kind = mediaKind(m) === 'video' ? 'video' : 'photo';
+  if (mediaKind(m) === 'video') { openVideo(v, id, m, seq); return; }
   if (mediaUrls.has(id)) { const i = new Image(); i.src = mediaUrls.get(id); fitPhoto(i, m); v.appendChild(i); }
   viewerButtons(v);
   try {
     const buf = await tg.downloadFull(m);
-    if (v.hidden || viewerId !== id) return;
+    if (v.hidden || seq !== viewerSeq) return;
     v.innerHTML = '';
     const img = new Image();
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
@@ -530,6 +537,40 @@ async function openPhoto(id, album = []) {
     v.appendChild(img);
     viewerButtons(v);
   } catch (e) { console.warn(`Photo of message ${id} did not load in the viewer:`, e); }
+}
+
+// A video opens in the viewer as in Telegram: its small blurred picture first (with «Loading…»), then the video plays there with its controls.
+// If the load fails, «Tap to load» on it loads it again.
+async function openVideo(v, id, m, seq) {
+  const va = attrOf(m, 'DocumentAttributeVideo');
+  const fit = (el) => {
+    if (!va?.w || !va?.h) return;
+    const k = Math.min(1, v.clientWidth / va.w, v.clientHeight / va.h);
+    el.style.width = Math.round(va.w * k) + 'px';
+    el.style.height = Math.round(va.h * k) + 'px';
+  };
+  const thumb = videoThumb(m);
+  if (thumb) { const i = new Image(); i.src = thumb; fit(i); v.appendChild(i); }
+  const wait = document.createElement('button');
+  wait.className = 'vload';
+  wait.textContent = T.loading;
+  v.appendChild(wait);
+  viewerButtons(v);
+  try {
+    const buf = await tg.downloadFull(m);
+    if (v.hidden || seq !== viewerSeq) return;
+    v.innerHTML = '';
+    if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+    viewerUrl = URL.createObjectURL(new Blob([buf], { type: m.media.document.mimeType || 'video/mp4' }));
+    const vid = document.createElement('video');
+    Object.assign(vid, { src: viewerUrl, controls: true, playsInline: true, autoplay: true });
+    fit(vid);
+    v.appendChild(vid);
+    viewerButtons(v);
+  } catch (e) {
+    console.warn(`Video of message ${id} did not load in the viewer:`, e);
+    if (wait.isConnected && seq === viewerSeq) { wait.textContent = T.tapToLoad; wait.dataset.retry = '1'; }
+  }
 }
 
 // A photo in the viewer has its own size (of the full photo), never more than the screen: the small copy from the feed shown first
@@ -556,6 +597,7 @@ function viewerButtons(v) {
 // The full photo is released when the viewer closes: a phone keeps only a few of them in memory.
 let viewerUrl = null;
 let viewerId = 0;
+let viewerSeq = 0;
 function stepViewer(step) {
   const i = viewerAlbum.indexOf(viewerId);
   if (i < 0 || $('#viewer').hidden) return;
@@ -566,6 +608,7 @@ function closeViewer() {
   const v = $('#viewer');
   resetZoom();
   v.hidden = true;
+  v.querySelector('video')?.pause();
   v.innerHTML = '';
   if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
 }
@@ -678,6 +721,30 @@ async function refreshReactions() {
 let hiddenAtBottom = false;
 let hiddenTop = 0; // the newest loaded message when the page was hidden
 let returning = false; // the catch-up after coming back runs; reading waits for it
+
+// Back after a break longer than 10 minutes: the feed opens as at start, wherever it was left (a jump stretch, a place higher up):
+// on the first unread message at the top of the screen with the divider above it, or at the very bottom; held there until the first touch.
+const LONG_BREAK = 10 * 60 * 1000;
+let hiddenSince = 0;
+let jumps = 0; // jumps made so far (jumpTo): a jump made after the return wins over the opening after a break
+async function openAfterBreak(jumpsAtReturn) {
+  if (!feedReady || jumps !== jumpsAtReturn) return;
+  returnId = null;
+  F.state.view = null;
+  // As at start: the history is loaded back to the first unread message (a feed started anew after a long absence has only the fresh ones).
+  let pages = 0;
+  try {
+    while (jumps === jumpsAtReturn && !F.state.reachedStart && F.state.minLoaded > F.state.readMax + 1 && pages++ < 10) await loadOlderRaw();
+    await ensureParents();
+  } catch {}
+  if (jumps !== jumpsAtReturn) return;
+  const first = F.visibleIds().find((id) => id > F.state.readMax && !F.get(id).out);
+  dividerId = first || null;
+  render({ stick: false });
+  const d = msgsEl.querySelector('.divider');
+  if (d) { d.scrollIntoView({ block: 'start' }); holdDivider(); } else { scrollToBottom(); holdBottom(); }
+  updateFabs();
+}
 
 // After coming back: if messages of others came while the page was hidden, the divider goes before the first unread one and the feed opens on it.
 function showReturnUnread() {
@@ -814,7 +881,14 @@ function renderPinbar() {
   const bar = $('#pinbar');
   if (!pinned.length) { bar.hidden = true; closePinlist(); return; }
   bar.querySelector('b').textContent = svcStrings.PinnedMessage || '';
-  bar.querySelector('.pin-t span').textContent = snippet(pinned[0]);
+  // The small picture of a pinned photo, video or link preview stands at the left, as in Telegram; beside a picture only the text
+  // of the message (no word Video), as in the lists.
+  const th = rowThumb(pinned[0]);
+  const own = (pinned[0].message || '').replace(/\s+/g, ' ').slice(0, 120);
+  bar.querySelector('.pin-t span').textContent = th && mediaKind(pinned[0]) !== 'file' ? own : snippet(pinned[0]);
+  const img = bar.querySelector('.pin-th');
+  img.hidden = !th;
+  if (th) img.src = th;
   const count = Math.max(pinnedTotal, pinned.length);
   bar.querySelector('.pin-n').textContent = count > 1 ? String(count) : '';
   bar.hidden = false;
@@ -1035,11 +1109,17 @@ let hold = null;
 const feedSize = new ResizeObserver(() => {
   if (!hold) return;
   if (hold.bottom) scrollToBottom();
+  else if (hold.divider) msgsEl.querySelector('.divider')?.scrollIntoView({ block: 'start' });
   else nodes.get(hold.id)?.el?.scrollIntoView({ block: 'start' });
 });
 function holdAt(id) {
   hold = { id };
   feedSize.observe(msgsEl);
+}
+function holdDivider() {
+  hold = { divider: true };
+  feedSize.observe(msgsEl);
+  feedSize.observe(list);
 }
 function holdBottom() {
   hold = { bottom: true };
@@ -1048,10 +1128,13 @@ function holdBottom() {
 }
 const letGo = () => { hold = null; };
 for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown']) addEventListener(ev, letGo, { passive: true, capture: true });
-// The bottom hold ends when the page is hidden, so the return to the page can show the unread divider (`showReturnUnread`).
-document.addEventListener('visibilitychange', () => { if (document.hidden && hold?.bottom) letGo(); });
+// The hold at the bottom or at the divider ends when the page is hidden, so the return to the page can show the unread divider.
+document.addEventListener('visibilitychange', () => { if (document.hidden && (hold?.bottom || hold?.divider)) letGo(); });
 
 async function jumpTo(id) {
+  // A jump (even one still loading) wins over the opening after a break, also one made while the page is hidden.
+  hiddenSince = 0;
+  jumps++;
   const v = F.state.view;
   const loaded = id >= F.state.minLoaded || (v && id >= v.min && id <= v.max);
   if (!loaded) {
@@ -1846,16 +1929,20 @@ function handleUpdate(u) {
 }
 
 // Catch-up after the app was in the background or the connection dropped: updates may have been missed.
-let syncing = false;
-let syncLater = null;
-async function sync() {
+// One catch-up at a time: a call while one runs (or waits for FLOOD_WAIT) gets that same one, so whoever waits for it
+// (the return to the page) goes on only when it is really done.
+let syncRun = null;
+function sync() {
+  if (syncRun) return syncRun;
   // While Telegram asks to wait (FLOOD_WAIT) the catch-up waits; the live updates keep coming.
   if (tg.floodLeft()) {
-    if (!syncLater) syncLater = setTimeout(() => { syncLater = null; sync(); }, tg.floodLeft());
-    return;
+    syncRun = new Promise((r) => setTimeout(r, tg.floodLeft())).then(() => { syncRun = null; return sync(); });
+    return syncRun;
   }
-  if (syncing) return;
-  syncing = true;
+  syncRun = syncNow().finally(() => { syncRun = null; });
+  return syncRun;
+}
+async function syncNow() {
   try {
     const top = F.maxId();
     let batch = await tg.getHistory({ limit: 50 });
@@ -1882,15 +1969,13 @@ async function sync() {
     render();
     // The feed started again from the fresh messages: the counters need today's messages, so the history is loaded back to midnight again, as at start.
     if (restarted) { catchUpDone = false; catchUpAfterStart(); }
-  } catch {} finally {
-    syncing = false;
-  }
+  } catch {}
 }
 
 // Every 30 seconds while the app is on screen, in case a live update was lost: one light request for the read marks and
 // the newest message id; the history is loaded (sync) only when a newer message than the loaded ones exists.
 async function poll() {
-  if (syncing || tg.floodLeft()) return;
+  if (syncRun || tg.floodLeft()) return;
   try {
     const rs = await tg.getReadState();
     if (rs.readInboxMaxId > F.state.readMax) { F.state.readMax = rs.readInboxMaxId; updateFabs(); }
@@ -1952,10 +2037,12 @@ function wire() {
     const ph = t.closest('.photo');
     if (ph) {
       if (ph.dataset.failed) { mediaObserver.unobserve(ph); loadFeedPhoto(ph); }
-      const album = [...msgEl.querySelectorAll('.photo[data-mid]')].map((x) => Number(x.dataset.mid));
-      openPhoto(Number(ph.dataset.mid || id), album);
+      openPhoto(Number(ph.dataset.mid || id), albumOf(msgEl));
       return;
     }
+    // A video (not a round one) opens in the viewer, as a photo does; a round video plays in the feed.
+    const vd = t.closest('.doc[data-kind="video"]:not(.round)');
+    if (vd) { openPhoto(Number(vd.dataset.mid || id), albumOf(msgEl)); return; }
     const doc = t.closest('.doc');
     if (doc) { openDoc(doc, Number(doc.dataset.mid || id)); return; }
     if (!t.closest('.bubble')) return;
@@ -2061,6 +2148,8 @@ function wire() {
   });
   resetZoom = wireZoom($('#viewer'), closeViewer, stepViewer);
   $('#viewer').addEventListener('click', (e) => {
+    // A video that did not load: «Tap to load» loads it again.
+    if (e.target.closest('.vload[data-retry]')) { openPhoto(viewerId, viewerAlbum); return; }
     const b = e.target.closest('.vb');
     if (!b) return;
     const step = Number(b.dataset.step);
@@ -2068,6 +2157,8 @@ function wire() {
   });
   document.addEventListener('keydown', (e) => {
     if ($('#viewer').hidden) return;
+    // The arrows on a video with the focus move its time (the browser does it), not the album.
+    if (e.target.closest?.('video')) return;
     if (e.key === 'ArrowRight') stepViewer(1);
     else if (e.key === 'ArrowLeft') stepViewer(-1);
   });
@@ -2287,14 +2378,22 @@ function wire() {
     if (document.visibilityState === 'visible') {
       // Back on screen after the feed was left at the bottom: nothing is marked read until the catch-up is done,
       // then the unread messages get the divider and the feed opens on it, as at start.
-      if (hiddenAtBottom) {
+      // A catch-up that began before the page was hidden may have missed what came during the break: another one runs after it.
+      const before = !!syncRun;
+      const catchUp = () => { const run = sync(); return before ? run.then(() => sync()) : run; };
+      if (hiddenSince && Date.now() - hiddenSince > LONG_BREAK) {
         returning = true;
-        sync().finally(() => { returning = false; showReturnUnread(); scheduleRead(); });
-      } else { sync(); scheduleRead(); }
+        const at = jumps;
+        catchUp().then(() => openAfterBreak(at)).finally(() => { returning = false; scheduleRead(); });
+      } else if (hiddenAtBottom) {
+        returning = true;
+        catchUp().finally(() => { returning = false; showReturnUnread(); scheduleRead(); });
+      } else { catchUp(); scheduleRead(); }
       shared.pull();
     } else {
       hiddenAtBottom = feedReady && !F.state.view && atBottom();
       hiddenTop = F.maxId();
+      hiddenSince = Date.now();
       shared.flushNow();
     }
   });

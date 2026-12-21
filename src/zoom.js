@@ -10,6 +10,10 @@ export function wireZoom(viewer, close, swipe = () => {}) {
   let pinch = null; // { dist, s, tx, ty, cx, cy } at the start of a pinch
   let down = null; // { x, y, t, moved } of a single finger/button
   let lastTap = 0;
+  let many = false; // two fingers were put on a video: the touch does nothing till all are up
+  let onVideo = null; // { id, x, y } of a finger or button put down on a video (only a swipe sideways is taken from it)
+  // A video (and its small picture while it loads) is not zoomed.
+  const isVideo = () => viewer.dataset.kind === 'video';
 
   const img = () => viewer.querySelector('img');
   const apply = () => {
@@ -40,9 +44,22 @@ export function wireZoom(viewer, close, swipe = () => {}) {
   viewer.addEventListener('pointerdown', (e) => {
     // The viewer's buttons (close, previous, next) get their own click.
     if (e.target.closest('button')) return;
+    // On a video only a swipe sideways counts (to the next or previous one of an album): a tap is the video's own (play, pause),
+    // and the bar of its controls at the bottom (the time line, the volume) is left to it entirely.
+    const vid = e.target.closest('video');
+    // A second finger on a video (a pinch there) makes the whole touch nothing: no swipe, no tap, until all fingers are up.
+    if (isVideo() && (onVideo || pointers.size)) { many = true; onVideo = null; down = null; }
+    if (vid) {
+      if (many) return;
+      const r = vid.getBoundingClientRect();
+      if (e.clientY > r.bottom - 56) return;
+      onVideo = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      return;
+    }
+    if (many) { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); return; }
     try { viewer.setPointerCapture(e.pointerId); } catch {}
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 2) { const p = two(); pinch = { dist: p.dist, s, tx, ty, cx: p.cx, cy: p.cy }; down = null; }
+    if (pointers.size === 2 && !isVideo()) { const p = two(); pinch = { dist: p.dist, s, tx, ty, cx: p.cx, cy: p.cy }; down = null; }
     else if (pointers.size === 1) down = { x: e.clientX, y: e.clientY, t: Date.now(), moved: false, tx, ty };
   });
   viewer.addEventListener('pointermove', (e) => {
@@ -66,6 +83,18 @@ export function wireZoom(viewer, close, swipe = () => {}) {
     }
   });
   const up = (e) => {
+    if (many) {
+      pointers.delete(e.pointerId);
+      if (!pointers.size) many = false;
+      return;
+    }
+    if (onVideo && onVideo.id === e.pointerId) {
+      const dx = e.clientX - onVideo.x;
+      const dy = e.clientY - onVideo.y;
+      onVideo = null;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) swipe(dx < 0 ? 1 : -1);
+      return;
+    }
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
     if (pinch) {
@@ -87,7 +116,7 @@ export function wireZoom(viewer, close, swipe = () => {}) {
     if (!d || d.moved || Date.now() - d.t > 400) return;
     // A tap: a second one soon after zooms in and out, a single one closes the photo that is not zoomed.
     const now = Date.now();
-    if (now - lastTap < 300) {
+    if (now - lastTap < 300 && !isVideo()) {
       lastTap = 0;
       const c = mid(e);
       if (s > 1) { s = 1; tx = 0; ty = 0; apply(); } else zoomAt(DOUBLE, c.x, c.y);
@@ -97,7 +126,7 @@ export function wireZoom(viewer, close, swipe = () => {}) {
     if (s === 1) setTimeout(() => { if (lastTap === now && s === 1 && !viewer.hidden) { lastTap = 0; close(); } }, 300);
   };
   viewer.addEventListener('pointerup', up);
-  viewer.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); pinch = null; down = null; });
+  viewer.addEventListener('pointercancel', (e) => { onVideo = null; pointers.delete(e.pointerId); if (!pointers.size) many = false; pinch = null; down = null; });
   // A two-finger swipe sideways on a touchpad comes as wheel events with deltaX: it goes to the next photo, once per gesture
   // (the sum of one gesture over 80 px; a pause of 300 ms ends the gesture). A pinch on a touchpad (ctrlKey) and the wheel up and down zoom.
   let side = 0;
@@ -105,6 +134,8 @@ export function wireZoom(viewer, close, swipe = () => {}) {
   let sideDone = false;
   viewer.addEventListener('wheel', (e) => {
     e.preventDefault();
+    // A video is not zoomed (and a touchpad pinch on it does not zoom the page either); a swipe sideways still turns the album.
+    if (isVideo() && (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX))) return;
     if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const now = Date.now();
       if (now - sideAt > 300) { side = 0; sideDone = false; }
@@ -120,5 +151,5 @@ export function wireZoom(viewer, close, swipe = () => {}) {
     zoomAt(s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), c.x, c.y);
   }, { passive: false });
 
-  return () => { s = 1; tx = 0; ty = 0; pointers.clear(); pinch = null; down = null; lastTap = 0; apply(); };
+  return () => { s = 1; tx = 0; ty = 0; pointers.clear(); pinch = null; down = null; onVideo = null; many = false; lastTap = 0; apply(); };
 }

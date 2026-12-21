@@ -43,6 +43,8 @@ button { font: inherit; cursor: pointer; border: 0; background: none; color: inh
 .feed { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 #pinbar { flex: none; display: flex; align-items: stretch; gap: 8px; text-align: left; background: #fff; margin: 0 10px 4px; padding: 5px 12px; border-radius: 14px; box-shadow: 0 1px 6px rgba(0,0,0,.12); }
 #pinbar[hidden] { display: none; }
+.pin-th { width: 36px; height: 36px; border-radius: 4px; object-fit: cover; flex: none; align-self: center; background: #d6dde3; }
+.pin-th[hidden] { display: none; }
 .pin-n { margin-left: auto; align-self: center; color: #8a979f; font-size: 13px; flex: none; }
 #pinlist { position: absolute; z-index: 6; left: 10px; right: 10px; top: 52px; max-height: 60%; overflow-y: auto; background: #fff; border-radius: 14px; box-shadow: 0 4px 24px rgba(0,0,0,.25); padding: 6px 0; }
 #pinlist[hidden] { display: none; }
@@ -248,6 +250,9 @@ blockquote { margin: 2px 0; padding-left: 8px; border-left: 3px solid #3ca5e0; }
 #viewer .vx { top: calc(12px + env(safe-area-inset-top)); right: 12px; }
 #viewer .vp { left: 12px; top: 50%; transform: translateY(-50%); }
 #viewer .vn { right: 12px; top: 50%; transform: translateY(-50%); }
+#viewer video { max-width: 100%; max-height: 100%; background: #000; }
+#viewer .vload { border: 0; font: inherit; cursor: default; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #fff; font-size: 15px; background: rgba(0,0,0,.5); padding: 4px 10px; border-radius: 12px; }
+#viewer .vload[data-retry] { cursor: pointer; }
 #viewer img { max-width: 100%; max-height: 100%; object-fit: contain; transform: translate(var(--tx, 0), var(--ty, 0)) scale(var(--s, 1)); user-select: none; -webkit-user-drag: none; }
 
 #toast { position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: 90vw; text-align: center; }
