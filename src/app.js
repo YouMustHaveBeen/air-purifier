@@ -336,6 +336,20 @@ const albumKind = (m) => { const k = mediaKind(m); return k === 'photo' || (k ==
 const attrOf = (m, name) => m.media?.document?.attributes?.find((a) => a.className === name);
 const albumLead = new Map(); // id of a message drawn inside an album -> id of the message that draws the album
 
+// A person known only from a reaction is drawn as «?» until Telegram names them: then the letter of the name takes its place.
+function nameReactor(av) {
+  const name = whoName(av.dataset.uid);
+  if (name && av.textContent === '?') av.textContent = initial(name);
+}
+// The same under all the messages drawn, once a list of reactions has brought names; a photo that could not be asked before is asked again.
+function nameReactors() {
+  for (const av of msgsEl.querySelectorAll('.rav')) {
+    if (av.textContent !== '?' || !whoName(av.dataset.uid)) continue;
+    nameReactor(av);
+    avatarOf(av.dataset.uid).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
+  }
+}
+
 function nodeFor(m, album = null) {
   const ctx = ctxFor(m);
   if (album) ctx.album = album;
@@ -346,7 +360,9 @@ function nodeFor(m, album = null) {
   if (m.media?.document && mediaKind(m) === 'sticker') CE.addDocs([m.media.document]);
   const el = masked ? maskEl(m, ctx) : buildMessage(m, ctx);
   el.querySelectorAll('.av, .rav, .fav[data-uid]').forEach((av) => {
-    (av.classList.contains('fav') ? tg.avatar(av.dataset.uid) : avatarOf(av.dataset.uid, m.id)).then((url) => { if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } });
+    (av.classList.contains('fav') ? tg.avatar(av.dataset.uid) : avatarOf(av.dataset.uid, m.id)).then((url) => {
+      if (url) { av.textContent = ''; av.style.backgroundImage = `url("${url}")`; } else if (av.classList.contains('rav')) nameReactor(av);
+    });
   });
   for (const photo of el.querySelectorAll('.photo')) {
     const pid = Number(photo.dataset.mid || m.id);
@@ -806,9 +822,7 @@ function updateFabs() {
   setFab('#fab-day', c.day, c.day > 0);
   setFab('#fab-mine', c.mine, F.getShowMine() && c.mine > 0);
   if (recent && !$('#settings').hidden) renderRecent(); // the numbers of Recent follow the new messages while the settings are open
-  // 🗑️: the share of the hidden people's messages in all messages of today, in whole percent.
-  setFab('#fab-hm', 0, c.hidden > 0);
-  $('#fab-hm i').textContent = c.hidden && c.day ? `${Math.round((c.hidden / c.day) * 100)}%` : '';
+  setFab('#fab-hm', c.hidden, c.hidden > 0);
   setFab('#fab-hr', c.hiddenReplies, c.hiddenReplies > 0);
   setFab('#fab-reactions', c.reactions.length, c.reactions.length > 0);
   setFab('#fab-mentions', c.mentions.length, c.mentions.length > 0);
@@ -1337,6 +1351,7 @@ function hydrateReactors(root, id) {
 async function showWhoReacted(id) {
   try {
     const rows = (await tg.getReactionsList(id)).filter((r) => !F.isHiddenUser(r.id));
+    nameReactors();
     const sheet = $('#sheet');
     sheet.classList.add('whopop');
     sheet.innerHTML = reactorsHtml(rows);
@@ -1445,6 +1460,7 @@ function openMenu(id) {
   if (total) {
     menu._rowsP = tg.getReactionsList(id);
     menu._rowsP.then((rows) => {
+      nameReactors();
       rows = rows.filter((r) => !F.isHiddenUser(r.id));
       menu._rows = rows;
       const box = menu.querySelector('.rx-avs');
@@ -1594,7 +1610,9 @@ function clearComposer() {
   setPhotoAttachment(null);
 }
 
-// «Vibrate every 10 minutes in the app» (Settings, phone only, this device): three short buzzes after every 10 minutes the app is on the screen.
+// «Vibrate every 10 minutes in the app» (Settings, phone only, this device): three buzzes after every 10 minutes the app is on the screen.
+// Each buzz is longer than 1000 ms: Chrome (159, 160) gives Android no kind of vibration, and Android takes a buzz of up to 1000 ms for touch feedback
+// and drops it when the phone's «Touch feedback» is at zero.
 // The time counts only while the app is seen; back within 2 minutes it goes on, after a longer break it starts from zero.
 function wireVibration() {
   if (!coarse || !('vibrate' in navigator)) return;
@@ -1619,8 +1637,8 @@ function wireVibration() {
     if (!since) return;
     const n = Math.floor((acc + Date.now() - since) / STEP);
     if (n <= buzzed) return;
-    buzzed = n; // counted while the setting is off too, so turning it on does not buzz at once
-    if (store.get('vibe', false)) navigator.vibrate([200, 150, 200, 150, 200]);
+    buzzed = n; // counted while the setting is off too, so turning it on does not give the three buzzes at once (only the single one of settings.js)
+    if (store.get('vibe', false)) navigator.vibrate([1100, 300, 1100, 300, 1100]);
   }, 15000);
 }
 

@@ -111,8 +111,12 @@ function wire() {
     if (onChanged) await onChanged();
   });
 
-  // Only on a phone that can vibrate; kept on this device only.
-  $('#vibe-on').addEventListener('change', (e) => store.set('vibe', e.target.checked));
+  // Only on a phone that can vibrate; kept on this device only. Turning it on buzzes once at once, so it is felt whether this phone lets the page vibrate
+  // (longer than 1000 ms for the same reason as in wireVibration of app.js).
+  $('#vibe-on').addEventListener('change', (e) => {
+    store.set('vibe', e.target.checked);
+    if (e.target.checked) navigator.vibrate?.(1100);
+  });
 
   $('#mine-on').addEventListener('change', (e) => {
     shared.setMineCounter(e.target.checked);
